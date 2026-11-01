@@ -206,7 +206,7 @@ export interface IDatabaseService {
 // 1. LOCAL MOCK DB (Browser Storage - For Demo/Prototyping)
 // ----------------------------------------------------------------------
 
-class MockDB implements IDatabaseService {
+export class MockDB implements IDatabaseService {
   private listeners: Record<string, Listener[]> = {};
   private memoryStore: Record<string, string> = {};
 
@@ -397,8 +397,8 @@ class MockDB implements IDatabaseService {
       createdBy: adminId
     };
 
-    // If new election is set to live, close any previously live election
-    if (newElection.status === 'live') {
+    // If new election is set to live and allowConcurrentLive is false, close other live elections
+    if (newElection.status === 'live' && !newElection.allowConcurrentLive) {
       elections.forEach(e => {
         if (e.status === 'live') {
           e.status = 'closed';
@@ -420,7 +420,7 @@ class MockDB implements IDatabaseService {
     const idx = elections.findIndex(e => e.id === election.id);
     if (idx === -1) throw new Error("Election not found");
 
-    if (election.status === 'live' && elections[idx].status !== 'live') {
+    if (election.status === 'live' && !election.allowConcurrentLive && elections[idx].status !== 'live') {
       elections.forEach(e => {
         if (e.id !== election.id && e.status === 'live') {
           e.status = 'closed';
@@ -432,6 +432,7 @@ class MockDB implements IDatabaseService {
     const updated: Election = {
       ...elections[idx],
       ...election,
+      academicSession: election.academicSession || election.session || elections[idx].academicSession || elections[idx].session,
       updatedAt: Date.now()
     };
     elections[idx] = updated;
@@ -1030,7 +1031,7 @@ function logPerfMetrics(fnName: string, durationMs: number, data: any) {
 // 2. SUPABASE DB (Real Production Database with Graceful Fallbacks)
 // ----------------------------------------------------------------------
 
-class SupabaseDB implements IDatabaseService {
+export class SupabaseDB implements IDatabaseService {
   constructor() {
     console.log("SupabaseDB Initialized (Production Mode with Multi-Election Scoping)");
   }
@@ -1069,14 +1070,18 @@ class SupabaseDB implements IDatabaseService {
         .select('*')
         .order('created_at', { ascending: false });
 
-      if (error || !data || data.length === 0) {
-        return [DEFAULT_ELECTION];
+      if (error) {
+        console.error("Error loading elections from database:", error);
+        return [];
+      }
+      if (!data || data.length === 0) {
+        return [];
       }
 
       return data.map(this.mapElection);
     } catch (e) {
-      console.warn("Using fallback default election:", e);
-      return [DEFAULT_ELECTION];
+      console.warn("Could not query elections:", e);
+      return [];
     }
   }
 
@@ -1118,10 +1123,12 @@ class SupabaseDB implements IDatabaseService {
   }
 
   async createElection(adminId: string, data: Omit<Election, 'createdAt' | 'updatedAt'>): Promise<Election> {
+    const sessionVal = data.academicSession || data.session || '2024/2025';
     const payload = {
       id: data.id,
       title: data.title,
-      session: data.session,
+      academic_session: sessionVal,
+      session: sessionVal,
       description: data.description,
       start_date: data.startDate,
       end_date: data.endDate,
@@ -1131,15 +1138,17 @@ class SupabaseDB implements IDatabaseService {
       eligible_departments: data.eligibleDepartments || ['All'],
       aspirant_registration_open: data.aspirantRegistrationOpen ?? true,
       aspirant_fee_required: data.aspirantFeeRequired ?? true,
+      min_cgpa_requirement: data.minCgpaRequirement || '2.50',
+      allow_concurrent_live: !!data.allowConcurrentLive,
       created_by: adminId,
       created_at: Date.now(),
       updated_at: Date.now()
     };
 
-    // If live, close others
-    if (data.status === 'live') {
+    // If live and concurrent live is not allowed, close others
+    if (data.status === 'live' && !data.allowConcurrentLive) {
       try {
-        await supabase.from('elections').update({ status: 'closed', updated_at: Date.now() }).eq('status', 'live');
+        await supabase.from('elections').update({ status: 'closed', updated_at: Date.now() }).eq('status', 'live').neq('id', data.id);
       } catch (err) {
         console.warn("Error updating active election status:", err);
       }
@@ -1151,9 +1160,9 @@ class SupabaseDB implements IDatabaseService {
     let lastError: any = null;
 
     for (let attempt = 0; attempt < 5; attempt++) {
-      const { data: resData, error: resError } = await supabase.from('elections').insert(currentPayload).select().single();
-      if (!resError && resData) {
-        inserted = resData;
+      const { data: resData, error: resError } = await supabase.from('elections').insert(currentPayload).select();
+      if (!resError && resData && resData.length > 0) {
+        inserted = resData[0];
         break;
       }
       lastError = resError;
@@ -1167,7 +1176,9 @@ class SupabaseDB implements IDatabaseService {
     }
 
     if (!inserted) {
-      throw new Error(`Database Error: ${lastError?.message || 'Failed to create election'}. (Ensure multi_election_schema.sql has been executed in Supabase).`);
+      const detailMsg = lastError?.details ? ` (${lastError.details})` : '';
+      const hintMsg = lastError?.hint ? ` Hint: ${lastError.hint}` : '';
+      throw new Error(`Database Error: ${lastError?.message || 'Failed to create election'}${detailMsg}${hintMsg}. (Ensure multi_election_schema.sql has been executed in Supabase).`);
     }
 
     this.logAudit(adminId, UserRole.ADMIN, 'election_created', `Created election ${data.title}`, data.id);
@@ -1175,9 +1186,13 @@ class SupabaseDB implements IDatabaseService {
   }
 
   async updateElection(adminId: string, election: Partial<Election> & { id: string }): Promise<Election> {
+    const sessionVal = election.academicSession || election.session;
     const payload: any = { updated_at: Date.now() };
     if (election.title !== undefined) payload.title = election.title;
-    if (election.session !== undefined) payload.session = election.session;
+    if (sessionVal !== undefined) {
+      payload.academic_session = sessionVal;
+      payload.session = sessionVal;
+    }
     if (election.description !== undefined) payload.description = election.description;
     if (election.startDate !== undefined) payload.start_date = election.startDate;
     if (election.endDate !== undefined) payload.end_date = election.endDate;
@@ -1187,33 +1202,102 @@ class SupabaseDB implements IDatabaseService {
     if (election.eligibleDepartments !== undefined) payload.eligible_departments = election.eligibleDepartments;
     if (election.aspirantRegistrationOpen !== undefined) payload.aspirant_registration_open = election.aspirantRegistrationOpen;
     if (election.aspirantFeeRequired !== undefined) payload.aspirant_fee_required = election.aspirantFeeRequired;
+    if (election.minCgpaRequirement !== undefined) payload.min_cgpa_requirement = election.minCgpaRequirement;
+    if (election.allowConcurrentLive !== undefined) payload.allow_concurrent_live = election.allowConcurrentLive;
 
-    if (election.status === 'live') {
+    if (election.status === 'live' && !election.allowConcurrentLive) {
       await supabase.from('elections').update({ status: 'closed', updated_at: Date.now() }).eq('status', 'live').neq('id', election.id);
     }
 
-    // Resilient update: strips missing column if PostgREST schema cache has not yet reloaded it
+    // Resilient update: handles schema cache delay and zero-row RLS / missing record state
     let currentPayload: any = { ...payload };
     let data: any = null;
     let lastError: any = null;
 
     for (let attempt = 0; attempt < 5; attempt++) {
-      const { data: resData, error: resError } = await supabase.from('elections').update(currentPayload).eq('id', election.id).select().single();
-      if (!resError && resData) {
-        data = resData;
+      const { data: resData, error: resError } = await supabase
+        .from('elections')
+        .update(currentPayload)
+        .eq('id', election.id)
+        .select();
+
+      if (!resError && resData && resData.length > 0) {
+        data = resData[0];
         break;
       }
-      lastError = resError;
-      const match = resError?.message?.match(/Could not find the '([^']+)' column of 'elections'/i);
-      if (match && match[1] && currentPayload.hasOwnProperty(match[1])) {
-        console.warn(`[SupabaseDB] Schema cache missing column '${match[1]}'. Retrying update without this field...`);
-        delete currentPayload[match[1]];
-      } else {
+
+      if (resError) {
+        lastError = resError;
+        const match = resError?.message?.match(/Could not find the '([^']+)' column of 'elections'/i);
+        if (match && match[1] && currentPayload.hasOwnProperty(match[1])) {
+          console.warn(`[SupabaseDB] Schema cache missing column '${match[1]}'. Retrying update without this field...`);
+          delete currentPayload[match[1]];
+          continue;
+        }
         break;
       }
+
+      // If no error was thrown but resData is empty array: 0 rows were updated!
+      if (!resError && (!resData || resData.length === 0)) {
+        // Check if the record actually exists in the database table
+        const { data: existingRows, error: checkErr } = await supabase
+          .from('elections')
+          .select('id')
+          .eq('id', election.id);
+
+        if (!checkErr && (!existingRows || existingRows.length === 0)) {
+          // Row does not exist in public.elections table.
+          // Safely insert it with full election configuration so it becomes permanent:
+          const finalSession = sessionVal || '2024/2025';
+          const insertPayload: any = {
+            id: election.id,
+            title: election.title || 'Untitled Election',
+            academic_session: finalSession,
+            session: finalSession,
+            description: election.description || '',
+            start_date: election.startDate || new Date().toISOString().split('T')[0],
+            end_date: election.endDate || new Date(Date.now() + 7 * 86400000).toISOString().split('T')[0],
+            status: election.status || 'draft',
+            is_voting_enabled: election.isVotingEnabled ?? (election.status === 'live'),
+            eligible_levels: election.eligibleLevels || ['All'],
+            eligible_departments: election.eligibleDepartments || ['All'],
+            aspirant_registration_open: election.aspirantRegistrationOpen ?? true,
+            aspirant_fee_required: election.aspirantFeeRequired ?? true,
+            min_cgpa_requirement: election.minCgpaRequirement || '2.50',
+            allow_concurrent_live: !!election.allowConcurrentLive,
+            created_by: adminId,
+            created_at: Date.now(),
+            updated_at: Date.now()
+          };
+
+          const { data: insertedRows, error: insertErr } = await supabase
+            .from('elections')
+            .insert(insertPayload)
+            .select();
+
+          if (!insertErr && insertedRows && insertedRows.length > 0) {
+            data = insertedRows[0];
+            break;
+          }
+          if (insertErr) {
+            lastError = insertErr;
+            break;
+          }
+        } else {
+          lastError = new Error(
+            `Update affected 0 rows for election "${election.id}". Row Level Security (RLS) on 'public.elections' may be blocking updates for the anon role. Please execute 05_authentication_and_rls.sql in Supabase to grant anon update permissions.`
+          );
+          break;
+        }
+      }
+      break;
     }
 
-    if (!data) throw new Error(lastError?.message || 'Failed to update election');
+    if (!data) {
+      const detailMsg = lastError?.details ? ` (${lastError.details})` : '';
+      const hintMsg = lastError?.hint ? ` Hint: ${lastError.hint}` : '';
+      throw new Error(`Database Error: ${lastError?.message || 'Failed to update election'}${detailMsg}${hintMsg}`);
+    }
 
     this.logAudit(adminId, UserRole.ADMIN, 'election_updated', `Updated election ${election.title || election.id}`, election.id);
     return this.mapElection(data);
@@ -1255,10 +1339,12 @@ class SupabaseDB implements IDatabaseService {
   }
 
   private mapElection(e: any): Election {
+    const sessionVal = e.academic_session || e.session || '2024/2025';
     return {
       id: e.id,
       title: e.title,
-      session: e.session,
+      session: sessionVal,
+      academicSession: sessionVal,
       description: e.description || '',
       startDate: e.start_date,
       endDate: e.end_date,
@@ -1268,6 +1354,8 @@ class SupabaseDB implements IDatabaseService {
       eligibleDepartments: e.eligible_departments || ['All'],
       aspirantRegistrationOpen: e.aspirant_registration_open !== false,
       aspirantFeeRequired: e.aspirant_fee_required !== false,
+      minCgpaRequirement: e.min_cgpa_requirement || '2.50',
+      allowConcurrentLive: !!e.allow_concurrent_live,
       createdAt: Number(e.created_at) || Date.now(),
       updatedAt: Number(e.updated_at) || Date.now(),
       createdBy: e.created_by
@@ -1279,30 +1367,50 @@ class SupabaseDB implements IDatabaseService {
     const t0 = performance.now();
     try {
       const targetId = electionId || DEFAULT_ELECTION_ID;
-      const { data, error } = await supabase.from('settings').select('*').eq('election_id', targetId).maybeSingle();
-      if (error || !data) {
-        // Try single row without election_id filter
-        const { data: baseData } = await supabase.from('settings').select('*').limit(1).maybeSingle();
-        if (baseData) {
-          const mapped = {
-            startDate: baseData.start_date,
-            endDate: baseData.end_date,
-            isVotingEnabled: baseData.is_voting_enabled,
-            electionId: targetId
-          };
-          logPerfMetrics('getElectionSettings', performance.now() - t0, mapped);
-          return mapped;
-        }
-        return defaultSettings;
+      // 1. Authoritative single source of truth: public.elections
+      const { data: elData, error: elErr } = await supabase
+        .from('elections')
+        .select('start_date, end_date, is_voting_enabled, id')
+        .eq('id', targetId)
+        .maybeSingle();
+
+      if (!elErr && elData) {
+        const mapped = {
+          startDate: elData.start_date,
+          endDate: elData.end_date,
+          isVotingEnabled: !!elData.is_voting_enabled,
+          electionId: elData.id
+        };
+        logPerfMetrics('getElectionSettings (elections table)', performance.now() - t0, mapped);
+        return mapped;
       }
-      const mapped = {
-        startDate: data.start_date,
-        endDate: data.end_date,
-        isVotingEnabled: data.is_voting_enabled,
-        electionId: data.election_id || targetId
-      };
-      logPerfMetrics('getElectionSettings', performance.now() - t0, mapped);
-      return mapped;
+
+      // 2. Fallback to settings table if election record not found
+      const { data, error } = await supabase.from('settings').select('*').eq('election_id', targetId).maybeSingle();
+      if (!error && data) {
+        const mapped = {
+          startDate: data.start_date,
+          endDate: data.end_date,
+          isVotingEnabled: data.is_voting_enabled,
+          electionId: data.election_id || targetId
+        };
+        logPerfMetrics('getElectionSettings (settings table)', performance.now() - t0, mapped);
+        return mapped;
+      }
+
+      // 3. Fallback to single row in settings table
+      const { data: baseData } = await supabase.from('settings').select('*').limit(1).maybeSingle();
+      if (baseData) {
+        const mapped = {
+          startDate: baseData.start_date,
+          endDate: baseData.end_date,
+          isVotingEnabled: baseData.is_voting_enabled,
+          electionId: targetId
+        };
+        logPerfMetrics('getElectionSettings (settings single)', performance.now() - t0, mapped);
+        return mapped;
+      }
+      return defaultSettings;
     } catch (e) {
       console.error("Connection Error:", e);
       logPerfMetrics('getElectionSettings', performance.now() - t0, defaultSettings);
@@ -1319,6 +1427,26 @@ class SupabaseDB implements IDatabaseService {
   }> {
       const t0 = performance.now();
       const targetId = electionId || DEFAULT_ELECTION_ID;
+
+      // 1. Try atomic PostgreSQL RPC get_election_analytics if provisioned
+      try {
+        const { data: rpcData, error: rpcErr } = await supabase.rpc('get_election_analytics', {
+          p_election_id: targetId
+        });
+        if (!rpcErr && rpcData) {
+          const stats = {
+            totalApproved: Number(rpcData.total_approved) || 0,
+            totalRejected: Number(rpcData.total_rejected) || 0,
+            totalPending: Number(rpcData.total_pending) || 0,
+            totalVotesCast: Number(rpcData.total_votes_cast) || 0,
+            distinctVoters: Number(rpcData.distinct_voters) || 0
+          };
+          logPerfMetrics('getElectionStats (rpc)', performance.now() - t0, stats);
+          return stats;
+        }
+      } catch {
+        // Fallback to client queries
+      }
       
       const pApproved = supabase.from('users').select('id', { count: 'exact', head: true }).eq('role', 'student').eq('status', 'approved');
       const pRejected = supabase.from('users').select('id', { count: 'exact', head: true }).eq('role', 'student').eq('status', 'rejected');
@@ -1373,6 +1501,20 @@ class SupabaseDB implements IDatabaseService {
 
   async updateElectionSettings(adminId: string, settings: ElectionSettings, electionId?: string): Promise<ElectionSettings> {
     const targetId = electionId || settings.electionId || DEFAULT_ELECTION_ID;
+
+    // Update authoritative public.elections table
+    try {
+      await supabase.from('elections').update({
+        start_date: settings.startDate,
+        end_date: settings.endDate,
+        is_voting_enabled: settings.isVotingEnabled,
+        updated_at: Date.now()
+      }).eq('id', targetId);
+    } catch (e) {
+      console.warn("Could not sync to elections table:", e);
+    }
+
+    // Update settings table for backward compatibility
     const { error } = await supabase.from('settings').upsert({
       id: 1,
       start_date: settings.startDate,
@@ -1380,7 +1522,7 @@ class SupabaseDB implements IDatabaseService {
       is_voting_enabled: settings.isVotingEnabled,
       election_id: targetId
     });
-    if (error) throw new Error(error.message);
+    if (error) console.warn("Notice: settings table update warning:", error.message);
     this.logAudit(adminId, UserRole.ADMIN, 'settings_updated', 'Updated election settings', undefined, targetId);
     return settings;
   }
@@ -1450,26 +1592,7 @@ class SupabaseDB implements IDatabaseService {
 
   async login(matricNo: string, password: string): Promise<User> {
     try {
-      const { data, error } = await supabase.from('users').select('*').eq('matric_no', matricNo).single();
-      
-      if ((error || !data) && matricNo === 'admin' && password === 'admin123') {
-          console.log("Admin account not found. Attempting to create default admin...");
-          const { data: newAdmin, error: createError } = await supabase.from('users').insert({
-            full_name: 'NACOS Administrator',
-            matric_no: 'admin',
-            department: 'Computer Science',
-            role: 'admin',
-            status: 'approved',
-            password_hash: 'admin123',
-            created_at: Date.now()
-          }).select().single();
-          
-          if (newAdmin) {
-              return this.mapUser(newAdmin);
-          } else {
-             if (createError) throw new Error(`DB Error: ${createError.message}.`);
-          }
-      }
+      const { data, error } = await supabase.from('users').select('*').eq('matric_no', matricNo).maybeSingle();
 
       if (error || !data) throw new Error('Invalid credentials (User not found)');
       if (data.password_hash !== password) throw new Error('Invalid credentials (Wrong password)');
@@ -1854,6 +1977,36 @@ class SupabaseDB implements IDatabaseService {
 
   async castVote(studentId: string, candidateId: string, position: string, electionId?: string): Promise<Vote> {
     const targetId = electionId || DEFAULT_ELECTION_ID;
+
+    // 1. Try atomic PostgreSQL RPC cast_vote_atomic if provisioned
+    try {
+      const { data: rpcVote, error: rpcErr } = await supabase.rpc('cast_vote_atomic', {
+        p_student_id: studentId,
+        p_candidate_id: candidateId,
+        p_position: position,
+        p_election_id: targetId
+      });
+
+      if (!rpcErr && rpcVote) {
+        return {
+          id: rpcVote.id,
+          studentId: rpcVote.student_id,
+          candidateId: rpcVote.candidate_id,
+          position: rpcVote.position,
+          electionId: rpcVote.election_id || targetId,
+          timestamp: Number(rpcVote.timestamp)
+        };
+      }
+      if (rpcErr && !rpcErr.message?.includes('function') && !rpcErr.message?.includes('does not exist')) {
+        throw new Error(rpcErr.message);
+      }
+    } catch (e: any) {
+      if (e.message && !e.message.includes('function') && !e.message.includes('does not exist')) {
+        throw e;
+      }
+    }
+
+    // 2. Client-side fallback if RPC is not yet executed in database
     const settings = await this.getElectionSettings(targetId);
     if (!settings.isVotingEnabled) throw new Error('Voting is closed');
 

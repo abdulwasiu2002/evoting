@@ -22,6 +22,7 @@ export interface Election {
   id: string;
   title: string;
   session: string; // e.g. "2024/2025" or "2025/2026"
+  academicSession?: string; // DB column alignment for public.elections.academic_session
   description: string;
   startDate: string; // ISO string or YYYY-MM-DD
   endDate: string; // ISO string or YYYY-MM-DD
@@ -31,6 +32,8 @@ export interface Election {
   eligibleDepartments?: string[]; // e.g. ['Computer Science'] or ['All']
   aspirantRegistrationOpen?: boolean;
   aspirantFeeRequired?: boolean;
+  minCgpaRequirement?: string;
+  allowConcurrentLive?: boolean;
   createdAt: number;
   updatedAt: number;
   createdBy?: string;
@@ -42,6 +45,7 @@ export const DEFAULT_ELECTION: Election = {
   id: DEFAULT_ELECTION_ID,
   title: 'NACOS General Elections 2024/2025',
   session: '2024/2025',
+  academicSession: '2024/2025',
   description: 'The official live executive election for the Nigeria Association of Computing Students (NACOS).',
   startDate: new Date().toISOString().split('T')[0],
   endDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
@@ -51,6 +55,8 @@ export const DEFAULT_ELECTION: Election = {
   eligibleDepartments: ['All'],
   aspirantRegistrationOpen: true,
   aspirantFeeRequired: true,
+  minCgpaRequirement: '2.50',
+  allowConcurrentLive: false,
   createdAt: 1714521600000,
   updatedAt: Date.now(),
   createdBy: 'admin-1'

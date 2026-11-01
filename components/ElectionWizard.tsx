@@ -56,6 +56,7 @@ export const ElectionWizard: React.FC<ElectionWizardProps> = ({
   const [aspirantRegistrationOpen, setAspirantRegistrationOpen] = useState<boolean>(true);
   const [aspirantFeeRequired, setAspirantFeeRequired] = useState<boolean>(true);
   const [minCgpaRequirement, setMinCgpaRequirement] = useState<string>('2.50');
+  const [allowConcurrentLive, setAllowConcurrentLive] = useState<boolean>(false);
 
   const availableLevels = ['ND I', 'ND II', 'HND I', 'HND II'];
 
@@ -88,6 +89,8 @@ export const ElectionWizard: React.FC<ElectionWizardProps> = ({
 
       setAspirantRegistrationOpen(initialElection.aspirantRegistrationOpen ?? true);
       setAspirantFeeRequired(initialElection.aspirantFeeRequired ?? true);
+      setMinCgpaRequirement(initialElection.minCgpaRequirement || '2.50');
+      setAllowConcurrentLive(!!initialElection.allowConcurrentLive);
 
       // Positions
       const filtered = existingPositions.filter(p => (p.electionId || DEFAULT_ELECTION_ID) === initialElection.id);
@@ -126,6 +129,8 @@ export const ElectionWizard: React.FC<ElectionWizardProps> = ({
       setSelectedDepts(departments);
       setAspirantRegistrationOpen(true);
       setAspirantFeeRequired(true);
+      setMinCgpaRequirement('2.50');
+      setAllowConcurrentLive(false);
 
       // Standard positions template
       setElectionPositions([
@@ -265,6 +270,7 @@ export const ElectionWizard: React.FC<ElectionWizardProps> = ({
       id: id || `election-${Date.now().toString(36)}`,
       title: title.trim(),
       session: session.trim(),
+      academicSession: session.trim(),
       description: description.trim(),
       startDate,
       endDate,
@@ -274,6 +280,8 @@ export const ElectionWizard: React.FC<ElectionWizardProps> = ({
       eligibleDepartments: allDeptsEligible ? ['All'] : selectedDepts,
       aspirantRegistrationOpen,
       aspirantFeeRequired,
+      minCgpaRequirement,
+      allowConcurrentLive,
       createdBy: adminId
     };
 
@@ -828,6 +836,24 @@ export const ElectionWizard: React.FC<ElectionWizardProps> = ({
                     <div className="text-[11px] text-slate-500 mt-1">Opens voting immediately for all eligible registered voters.</div>
                   </button>
                 </div>
+
+                {status === 'live' && (
+                  <div className="mt-4 p-3.5 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between">
+                    <div>
+                      <p className="text-xs font-bold text-slate-800">Allow Concurrent Live Elections</p>
+                      <p className="text-[11px] text-slate-500">If checked, existing live elections will remain live alongside this election.</p>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer">
+                      <input 
+                        type="checkbox" 
+                        checked={allowConcurrentLive} 
+                        onChange={(e) => setAllowConcurrentLive(e.target.checked)} 
+                        className="sr-only peer" 
+                      />
+                      <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+                    </label>
+                  </div>
+                )}
               </div>
             </div>
           )}

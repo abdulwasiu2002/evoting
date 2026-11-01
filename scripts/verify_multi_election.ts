@@ -10,12 +10,15 @@
  * 7. Rejection of votes in closed/archived elections
  */
 
-import { db } from '../services/mockDb';
+import { MockDB } from '../services/mockDb';
 import { DEFAULT_ELECTION_ID, Election, UserRole, ApprovalStatus } from '../types';
+
+// Strictly isolated in-memory test database — never touches live Supabase production
+const db = new MockDB();
 
 async function runTests() {
   console.log("================================================================================");
-  console.log("       NACOS E-VOTING — MULTI-ELECTION ARCHITECTURE VERIFICATION TEST");
+  console.log("   NACOS E-VOTING — MULTI-ELECTION ARCHITECTURE VERIFICATION TEST (ISOLATED)");
   console.log("================================================================================");
 
   let passed = 0;
@@ -184,9 +187,61 @@ async function runTests() {
     }
     assert(deletionBlocked, "Election with votes cannot be deleted (Safety Guard enforced)");
 
-    // Restore baseline election to live
-    await db.setElectionStatus('admin-1', DEFAULT_ELECTION_ID, 'live');
-    await db.setElectionStatus('admin-1', secondElectionId, 'closed');
+    // TEST 9: Editing Existing Election via updateElection
+    console.log("\n--- TEST 9: Editing Existing Baseline Election ---");
+    const updatedBaseline = await db.updateElection('admin-1', {
+      id: DEFAULT_ELECTION_ID,
+      description: 'Updated official executive election description.',
+      aspirantFeeRequired: true,
+      aspirantRegistrationOpen: true
+    });
+    assert(updatedBaseline.id === DEFAULT_ELECTION_ID, "Updated baseline retains exact ID (nacos-election-2024)");
+    assert(updatedBaseline.description === 'Updated official executive election description.', "Baseline description updated successfully");
+
+    // TEST 10: Saving as Draft
+    console.log("\n--- TEST 10: Save Draft Election Workflow ---");
+    const draftElectionId = 'nacos-draft-2026';
+    const draftCreated = await db.createElection('admin-1', {
+      id: draftElectionId,
+      title: 'NACOS Constitutional Amendment Draft 2026',
+      session: '2025/2026',
+      description: 'Draft referendum election.',
+      startDate: new Date().toISOString().split('T')[0],
+      endDate: new Date(Date.now() + 10 * 86400000).toISOString().split('T')[0],
+      status: 'draft',
+      isVotingEnabled: false,
+      eligibleLevels: ['All'],
+      eligibleDepartments: ['All'],
+      aspirantRegistrationOpen: false,
+      aspirantFeeRequired: false
+    });
+    assert(draftCreated.status === 'draft', "Draft election created with status DRAFT");
+    assert(draftCreated.isVotingEnabled === false, "Draft election voting is disabled");
+
+    // TEST 11: Scheduling an Election
+    console.log("\n--- TEST 11: Schedule Launch Workflow ---");
+    const scheduledRes = await db.setElectionStatus('admin-1', draftElectionId, 'scheduled');
+    assert(scheduledRes.status === 'scheduled', "Election successfully transitioned to SCHEDULED");
+    assert(scheduledRes.isVotingEnabled === false, "Scheduled election voting remains disabled until live");
+
+    // TEST 12: Publishing as Live (and verifying baseline voting counts remain unchanged)
+    console.log("\n--- TEST 12: Publish as LIVE and Voting Data Preservation ---");
+    const prePublishBaselineStats = await db.getElectionStats(DEFAULT_ELECTION_ID);
+    
+    // Switch baseline back to live
+    const liveBaseline = await db.setElectionStatus('admin-1', DEFAULT_ELECTION_ID, 'live');
+    assert(liveBaseline.status === 'live', "Baseline election set to LIVE");
+    assert(liveBaseline.isVotingEnabled === true, "Baseline voting enabled when LIVE");
+
+    const postPublishBaselineStats = await db.getElectionStats(DEFAULT_ELECTION_ID);
+    assert(postPublishBaselineStats.totalVotesCast === prePublishBaselineStats.totalVotesCast, "Baseline votes completely unchanged after status changes");
+    assert(postPublishBaselineStats.distinctVoters === prePublishBaselineStats.distinctVoters, "Baseline distinct voters completely unchanged after status changes");
+
+    // Clean up draft test election
+    try {
+      await db.deleteElection('admin-1', draftElectionId);
+      console.log("[PASS] Cleaned up test draft election");
+    } catch {}
 
     // SUMMARY
     console.log("\n================================================================================");

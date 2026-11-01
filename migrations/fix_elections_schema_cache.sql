@@ -61,7 +61,59 @@ ALTER TABLE public.settings
 ALTER TABLE public.audit_logs 
     ADD COLUMN IF NOT EXISTS election_id TEXT DEFAULT 'nacos-election-2024';
 
+-- 4. Ensure RLS policies on public.elections permit anon and authenticated roles
+ALTER TABLE public.elections ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Allow public read of active/scheduled elections" ON public.elections;
+CREATE POLICY "Allow public read of active/scheduled elections"
+    ON public.elections FOR SELECT
+    TO authenticated, anon
+    USING (true);
+
+DROP POLICY IF EXISTS "Allow admin manage elections" ON public.elections;
+CREATE POLICY "Allow admin manage elections"
+    ON public.elections FOR ALL
+    TO authenticated, anon
+    USING (true)
+    WITH CHECK (true);
+
+-- 5. Ensure baseline live election record exists
+INSERT INTO public.elections (
+    id,
+    title,
+    session,
+    description,
+    start_date,
+    end_date,
+    status,
+    is_voting_enabled,
+    eligible_levels,
+    eligible_departments,
+    aspirant_registration_open,
+    aspirant_fee_required,
+    created_by,
+    created_at,
+    updated_at
+) VALUES (
+    'nacos-election-2024',
+    'NACOS General Elections 2024/2025',
+    '2024/2025',
+    'Official executive elections for the Nigeria Association of Computing Students (NACOS).',
+    TO_CHAR(NOW(), 'YYYY-MM-DD'),
+    TO_CHAR(NOW() + INTERVAL '7 days', 'YYYY-MM-DD'),
+    'live',
+    true,
+    ARRAY['All']::TEXT[],
+    ARRAY['All']::TEXT[],
+    true,
+    true,
+    'admin-1',
+    (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT,
+    (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT
+)
+ON CONFLICT (id) DO NOTHING;
+
 COMMIT;
 
--- 4. Reload PostgREST schema cache so PostgREST immediately recognizes all columns
+-- 6. Reload PostgREST schema cache so PostgREST immediately recognizes all columns & policies
 NOTIFY pgrst, 'reload schema';

@@ -89,14 +89,49 @@ export const AdminDashboard: React.FC = () => {
       setElections(all);
       let current = all.find(e => e.id === selectedElectionId);
       if (!current) {
-        current = all.find(e => e.status === 'live') || all[0] || DEFAULT_ELECTION;
-        setSelectedElectionId(current.id);
+        current = all.find(e => e.status === 'live') || all[0] || null;
+        if (current) {
+          setSelectedElectionId(current.id);
+        } else {
+          setSelectedElectionId(DEFAULT_ELECTION_ID);
+        }
       }
       setSelectedElection(current);
       return all;
     } catch (e) {
       console.error("Error fetching elections:", e);
       return [];
+    }
+  };
+
+  const handleRestoreBaselineElection = async () => {
+    try {
+      setElectionActionMsg({ text: 'Registering baseline NACOS 2024/2025 live election in database...', type: 'success' });
+      const created = await db.createElection('admin-1', {
+        id: DEFAULT_ELECTION_ID,
+        title: 'NACOS General Elections 2024/2025',
+        session: '2024/2025',
+        academicSession: '2024/2025',
+        description: 'The official live executive election for the Nigeria Association of Computing Students (NACOS).',
+        startDate: '2024-05-01',
+        endDate: '2026-11-08',
+        status: 'live',
+        isVotingEnabled: true,
+        eligibleLevels: ['All'],
+        eligibleDepartments: ['All'],
+        aspirantRegistrationOpen: true,
+        aspirantFeeRequired: true,
+        minCgpaRequirement: '2.50',
+        allowConcurrentLive: false,
+        createdBy: 'admin-1'
+      });
+      await fetchElections();
+      setSelectedElectionId(created.id);
+      setSelectedElection(created);
+      setElectionActionMsg({ text: 'Baseline election successfully registered in database!', type: 'success' });
+      setTimeout(() => setElectionActionMsg(null), 4000);
+    } catch (err: any) {
+      setElectionActionMsg({ text: `Failed to register baseline election: ${err.message}`, type: 'error' });
     }
   };
 
@@ -1083,17 +1118,28 @@ export const AdminDashboard: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <select
-            value={selectedElectionId}
-            onChange={(e) => handleSwitchElection(e.target.value)}
-            className="bg-slate-800 text-white text-xs font-semibold px-3 py-2 rounded-xl border border-slate-700 outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
-          >
-            {elections.map((el) => (
-              <option key={el.id} value={el.id}>
-                [{el.status.toUpperCase()}] {el.title} ({el.session})
-              </option>
-            ))}
-          </select>
+          {elections.length === 0 ? (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={handleRestoreBaselineElection}
+              className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs py-1.5"
+            >
+              Restore 2024/2025 Baseline
+            </Button>
+          ) : (
+            <select
+              value={selectedElectionId}
+              onChange={(e) => handleSwitchElection(e.target.value)}
+              className="bg-slate-800 text-white text-xs font-semibold px-3 py-2 rounded-xl border border-slate-700 outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
+            >
+              {elections.map((el) => (
+                <option key={el.id} value={el.id}>
+                  [{el.status.toUpperCase()}] {el.title} ({el.session})
+                </option>
+              ))}
+            </select>
+          )}
 
           <Button
             variant="outline"
@@ -1496,6 +1542,14 @@ export const AdminDashboard: React.FC = () => {
                     >
                       <PlusCircle className="w-4 h-4" />
                       <span>Create New Election</span>
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={handleRestoreBaselineElection}
+                      className="text-xs border-emerald-300 text-emerald-700 hover:bg-emerald-50"
+                    >
+                      Restore 2024/2025 Baseline Election
                     </Button>
                   </div>
                 </div>
