@@ -27,8 +27,19 @@ CREATE TABLE IF NOT EXISTS public.elections (
     aspirant_fee_required BOOLEAN DEFAULT true,
     created_by TEXT,
     created_at BIGINT NOT NULL DEFAULT (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT,
-    updated_at BIGINT NOT NULL DEFAULT (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT
 );
+
+-- 1b. Ensure newly added columns exist if public.elections already existed prior to migration
+ALTER TABLE public.elections 
+    ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '',
+    ADD COLUMN IF NOT EXISTS is_voting_enabled BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS eligible_levels TEXT[] DEFAULT ARRAY['All']::TEXT[],
+    ADD COLUMN IF NOT EXISTS eligible_departments TEXT[] DEFAULT ARRAY['All']::TEXT[],
+    ADD COLUMN IF NOT EXISTS aspirant_registration_open BOOLEAN DEFAULT true,
+    ADD COLUMN IF NOT EXISTS aspirant_fee_required BOOLEAN DEFAULT true,
+    ADD COLUMN IF NOT EXISTS created_by TEXT DEFAULT 'admin-1',
+    ADD COLUMN IF NOT EXISTS created_at BIGINT DEFAULT (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT,
+    ADD COLUMN IF NOT EXISTS updated_at BIGINT DEFAULT (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT;
 
 -- 2. Non-Destructive Column Additions to Existing Tables
 -- Each table receives election_id with DEFAULT 'nacos-election-2024'
@@ -130,6 +141,9 @@ BEGIN
 END $$;
 
 COMMIT;
+
+-- Reload PostgREST schema cache
+NOTIFY pgrst, 'reload schema';
 
 -- ==============================================================================
 -- POST-MIGRATION BASELINE VERIFICATION QUERIES

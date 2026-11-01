@@ -1145,9 +1145,29 @@ class SupabaseDB implements IDatabaseService {
       }
     }
 
-    const { data: inserted, error } = await supabase.from('elections').insert(payload).select().single();
-    if (error) {
-      throw new Error(`Database Error: ${error.message}. (Ensure multi_election_schema.sql has been executed).`);
+    // Resilient insert: strips missing column if PostgREST schema cache has not yet reloaded it
+    let currentPayload: any = { ...payload };
+    let inserted: any = null;
+    let lastError: any = null;
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { data: resData, error: resError } = await supabase.from('elections').insert(currentPayload).select().single();
+      if (!resError && resData) {
+        inserted = resData;
+        break;
+      }
+      lastError = resError;
+      const match = resError?.message?.match(/Could not find the '([^']+)' column of 'elections'/i);
+      if (match && match[1] && currentPayload.hasOwnProperty(match[1])) {
+        console.warn(`[SupabaseDB] Schema cache missing column '${match[1]}'. Retrying insert without this field...`);
+        delete currentPayload[match[1]];
+      } else {
+        break;
+      }
+    }
+
+    if (!inserted) {
+      throw new Error(`Database Error: ${lastError?.message || 'Failed to create election'}. (Ensure multi_election_schema.sql has been executed in Supabase).`);
     }
 
     this.logAudit(adminId, UserRole.ADMIN, 'election_created', `Created election ${data.title}`, data.id);
@@ -1172,8 +1192,28 @@ class SupabaseDB implements IDatabaseService {
       await supabase.from('elections').update({ status: 'closed', updated_at: Date.now() }).eq('status', 'live').neq('id', election.id);
     }
 
-    const { data, error } = await supabase.from('elections').update(payload).eq('id', election.id).select().single();
-    if (error) throw new Error(error.message);
+    // Resilient update: strips missing column if PostgREST schema cache has not yet reloaded it
+    let currentPayload: any = { ...payload };
+    let data: any = null;
+    let lastError: any = null;
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { data: resData, error: resError } = await supabase.from('elections').update(currentPayload).eq('id', election.id).select().single();
+      if (!resError && resData) {
+        data = resData;
+        break;
+      }
+      lastError = resError;
+      const match = resError?.message?.match(/Could not find the '([^']+)' column of 'elections'/i);
+      if (match && match[1] && currentPayload.hasOwnProperty(match[1])) {
+        console.warn(`[SupabaseDB] Schema cache missing column '${match[1]}'. Retrying update without this field...`);
+        delete currentPayload[match[1]];
+      } else {
+        break;
+      }
+    }
+
+    if (!data) throw new Error(lastError?.message || 'Failed to update election');
 
     this.logAudit(adminId, UserRole.ADMIN, 'election_updated', `Updated election ${election.title || election.id}`, election.id);
     return this.mapElection(data);
