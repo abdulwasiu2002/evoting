@@ -1,4 +1,14 @@
 -- ==============================================================================
+-- DEPRECATED — DO NOT EXECUTE IN PRODUCTION
+-- Superseded by numbered migrations:
+--   01_pre_migration_diagnostic.sql
+--   02_baseline_election_restoration.sql
+--   03_multi_election_schema_and_constraints.sql
+--   04_voting_integrity_and_rpc.sql
+--   05_authentication_and_rls.sql
+--   06_post_migration_verification.sql
+-- Kept for historical reference only (contains legacy 'session' column & permissive RLS).
+-- ==============================================================================
 -- NACOS E-VOTING SYSTEM — MULTI-ELECTION SCHEMA MIGRATION
 -- Production-Safe, Non-Destructive DDL & Baseline Association
 -- ==============================================================================

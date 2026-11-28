@@ -3,7 +3,7 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button } from '../components/Button';
 import { db } from '../services/mockDb';
-import { User } from '../types';
+import { Election, User } from '../types';
 
 interface Props {
   user: User;
@@ -13,8 +13,11 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
   
   // Data
+  const [elections, setElections] = useState<Election[]>([]);
+  const [selectedElectionId, setSelectedElectionId] = useState<string>('');
   const [positions, setPositions] = useState<string[]>([]);
 
   // Images
@@ -32,15 +35,35 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
   useEffect(() => {
     const fetchData = async () => {
       try {
-        const p = await db.getPositions();
-        setPositions(p.map(pos => pos.name));
-        if (p.length > 0) setFormData(prev => ({ ...prev, position: p[0].name }));
+        const elList = await db.getElections();
+        setElections(elList);
+        const openEl = elList.find(
+          (e) => e.aspirantRegistrationOpen !== false && e.status !== 'closed' && e.status !== 'archived'
+        ) || elList[0];
+        if (openEl) {
+          setSelectedElectionId(openEl.id);
+          const p = await db.getPositions(openEl.id);
+          setPositions(p.map(pos => pos.name));
+          if (p.length > 0) setFormData(prev => ({ ...prev, position: p[0].name }));
+        }
       } catch (e) {
           console.error(e);
       }
     };
     fetchData();
   }, []);
+
+  const handleElectionChange = async (electionId: string) => {
+    setSelectedElectionId(electionId);
+    setFormData(prev => ({ ...prev, position: '' }));
+    if (!electionId) {
+      setPositions([]);
+      return;
+    }
+    const p = await db.getPositions(electionId);
+    setPositions(p.map(pos => pos.name));
+    if (p.length > 0) setFormData(prev => ({ ...prev, position: p[0].name }));
+  };
 
   // Reuse compression logic
   const compressImage = (file: File): Promise<string> => {
@@ -95,18 +118,29 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
       }
   };
 
+  const selectedElection = elections.find((e) => e.id === selectedElectionId) || null;
+  const registrationClosed =
+    !selectedElection ||
+    selectedElection.aspirantRegistrationOpen === false ||
+    selectedElection.status === 'closed' ||
+    selectedElection.status === 'archived';
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (registrationClosed) {
+        setError("Aspirant nominations are closed for the selected election.");
+        return;
+    }
     if (!passportPreview || !resultPreview) {
         setError("Both Passport and Result document are required.");
         return;
     }
     setLoading(true);
     setError(null);
+    setSuccessMsg(null);
     
     try {
         await db.registerAspirant({
-            // Pull strictly from the logged-in user to ensure linkage
             fullName: user.fullName,
             matricNo: user.matricNo,
             department: user.department,
@@ -118,9 +152,9 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
             resultUrl: resultPreview,
             address: formData.address,
             phone: formData.phone
-        });
-        alert("Aspirant application submitted successfully! You can track your status in your Dashboard.");
-        navigate('/dashboard');
+        }, selectedElectionId);
+        setSuccessMsg("Aspirant application submitted! Redirecting to your dashboard...");
+        setTimeout(() => navigate('/dashboard'), 1200);
     } catch (err: any) {
         setError(err.message || "Submission failed");
     } finally {
@@ -136,6 +170,7 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
                 <p className="text-xs sm:text-sm text-gray-500 mb-4 sm:mb-6">Apply to contest for an executive position.</p>
 
                 {error && <div className="bg-red-50 text-red-700 p-3 rounded-lg mb-4 text-xs sm:text-sm">{error}</div>}
+                {successMsg && <div className="bg-emerald-50 text-emerald-800 p-3 rounded-lg mb-4 text-xs sm:text-sm">{successMsg}</div>}
 
                 <div className="bg-blue-50 p-3 sm:p-4 rounded-xl mb-6 border border-blue-100">
                     <p className="text-[10px] sm:text-xs text-blue-500 uppercase font-bold mb-1">Applicant Profile</p>
@@ -152,6 +187,20 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
                 </div>
 
                 <form onSubmit={handleSubmit} className="space-y-4">
+                    <div>
+                        <label className="block text-xs sm:text-sm font-medium text-gray-700">Select Election</label>
+                        <select
+                            className="mt-1 block w-full border border-gray-300 rounded-lg px-3 py-2 bg-white text-sm"
+                            value={selectedElectionId}
+                            onChange={(e) => handleElectionChange(e.target.value)}
+                        >
+                            {elections.map((el) => (
+                                <option key={el.id} value={el.id}>
+                                    {el.title} ({el.academicSession || el.session}) - [{el.status.toUpperCase()}]
+                                </option>
+                            ))}
+                        </select>
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                         <div>
                             <label className="block text-xs sm:text-sm font-medium text-gray-700">Position</label>

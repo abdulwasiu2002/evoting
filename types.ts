@@ -21,8 +21,8 @@ export type ElectionStatus = 'draft' | 'scheduled' | 'live' | 'closed' | 'archiv
 export interface Election {
   id: string;
   title: string;
-  session: string; // e.g. "2024/2025" or "2025/2026"
-  academicSession?: string; // DB column alignment for public.elections.academic_session
+  academicSession: string; // Canonical DB field: public.elections.academic_session
+  session?: string; // Optional UI compatibility alias (never sent to public.elections)
   description: string;
   startDate: string; // ISO string or YYYY-MM-DD
   endDate: string; // ISO string or YYYY-MM-DD
@@ -32,7 +32,7 @@ export interface Election {
   eligibleDepartments?: string[]; // e.g. ['Computer Science'] or ['All']
   aspirantRegistrationOpen?: boolean;
   aspirantFeeRequired?: boolean;
-  minCgpaRequirement?: string;
+  minCgpaRequirement?: string; // Added explicitly in migration 03
   allowConcurrentLive?: boolean;
   createdAt: number;
   updatedAt: number;
@@ -41,12 +41,16 @@ export interface Election {
 
 export const DEFAULT_ELECTION_ID = 'nacos-election-2024';
 
+/**
+ * DEMO / MOCK SEED ONLY:
+ * Never use DEFAULT_ELECTION as a live production fallback in Supabase mode.
+ */
 export const DEFAULT_ELECTION: Election = {
   id: DEFAULT_ELECTION_ID,
   title: 'NACOS General Elections 2024/2025',
-  session: '2024/2025',
   academicSession: '2024/2025',
-  description: 'The official live executive election for the Nigeria Association of Computing Students (NACOS).',
+  session: '2024/2025',
+  description: 'Demo executive election seed for the Nigeria Association of Computing Students (NACOS).',
   startDate: new Date().toISOString().split('T')[0],
   endDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
   status: 'live',
@@ -72,15 +76,16 @@ export interface Position {
 
 export interface User {
   id: string;
+  authUserId?: string;
   fullName: string;
-  matricNo: string; // Used as login for students
+  matricNo: string; // Used as login identifier for students
   email?: string;
   department: string;
-  level?: string; // Added level
+  level?: string;
   role: UserRole;
   status: ApprovalStatus;
-  passwordHash: string; // In real app, hashed. Here, plain for mock.
-  idCardUrl?: string; // Mock URL
+  passwordHash: string; // Used only in MockDB or server-side legacy migration; never returned from Supabase
+  idCardUrl?: string;
   rejectionReason?: string;
   createdAt: number;
 }

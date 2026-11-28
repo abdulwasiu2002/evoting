@@ -9,9 +9,20 @@ import { Election } from '../types';
 export const Landing: React.FC = () => {
   const navigate = useNavigate();
   const [activeElection, setActiveElection] = useState<Election | null>(null);
+  const [scheduledElection, setScheduledElection] = useState<Election | null>(null);
 
   useEffect(() => {
-    db.getActiveElection().then(setActiveElection).catch(console.error);
+    Promise.all([db.getActiveElection(), db.getElections()])
+      .then(([active, all]) => {
+        setActiveElection(active);
+        if (!active) {
+          const nextScheduled = all.find((e) => e.status === 'scheduled') || null;
+          setScheduledElection(nextScheduled);
+        } else {
+          setScheduledElection(null);
+        }
+      })
+      .catch(console.error);
   }, []);
 
   // Mock Data for the Trading-style Chart
@@ -56,17 +67,27 @@ export const Landing: React.FC = () => {
             
             {/* Trust Badge - Dynamic Election Status */}
             <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-slate-50 border border-slate-200 shadow-sm backdrop-blur-sm bg-opacity-80">
-              <span className="relative flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-              </span>
+              {activeElection ? (
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                </span>
+              ) : scheduledElection ? (
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500"></span>
+              ) : (
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-slate-400"></span>
+              )}
               <span className="text-xs font-semibold text-slate-600 tracking-wide">
                 {activeElection ? (
                   <>
-                    <strong className="text-slate-800">{activeElection.title}</strong> • Session {activeElection.session} • <span className="text-emerald-700 font-bold uppercase">{activeElection.status}</span>
+                    <strong className="text-slate-800">{activeElection.title}</strong> • Session {activeElection.academicSession || activeElection.session} • <span className="text-emerald-700 font-bold uppercase">LIVE</span>
+                  </>
+                ) : scheduledElection ? (
+                  <>
+                    Upcoming: <strong className="text-slate-800">{scheduledElection.title}</strong> ({scheduledElection.academicSession || scheduledElection.session}) • Opens {scheduledElection.startDate}
                   </>
                 ) : (
-                  <>Official NACOS Platform • <span className="text-emerald-700">Federal Poly Bida</span></>
+                  <>No Active Election Currently Open • <span className="text-emerald-700">NACOS Federal Poly Bida</span></>
                 )}
               </span>
             </div>
@@ -249,15 +270,29 @@ export const Landing: React.FC = () => {
                                 {/* Header imitating a trading terminal */}
                                 <div className="bg-slate-50 border-b border-slate-100 px-4 sm:px-5 py-4 flex justify-between items-center">
                                     <div className="flex items-center gap-2 sm:gap-3">
-                                        <div className="flex items-center gap-1.5 px-2 py-1 bg-emerald-100 rounded text-emerald-700 text-[10px] sm:text-xs font-bold border border-emerald-200">
-                                            <span className="w-1.5 h-1.5 bg-emerald-600 rounded-full animate-pulse"></span>
-                                            LIVE
-                                        </div>
+                                        {activeElection && activeElection.isVotingEnabled ? (
+                                          <div className="flex items-center gap-1.5 px-2 py-1 bg-emerald-100 rounded text-emerald-700 text-[10px] sm:text-xs font-bold border border-emerald-200">
+                                              <span className="w-1.5 h-1.5 bg-emerald-600 rounded-full animate-pulse"></span>
+                                              LIVE
+                                          </div>
+                                        ) : scheduledElection ? (
+                                          <div className="flex items-center gap-1.5 px-2 py-1 bg-blue-100 rounded text-blue-700 text-[10px] sm:text-xs font-bold border border-blue-200">
+                                              SCHEDULED
+                                          </div>
+                                        ) : (
+                                          <div className="flex items-center gap-1.5 px-2 py-1 bg-slate-200 rounded text-slate-700 text-[10px] sm:text-xs font-bold border border-slate-300">
+                                              STANDBY
+                                          </div>
+                                        )}
                                         <span className="text-slate-700 font-bold text-xs sm:text-sm tracking-tight">VOTE/HOUR VOLUME</span>
                                     </div>
                                     <div className="text-[10px] sm:text-xs font-mono text-slate-400 flex items-center gap-2">
-                                        <span className="w-2 h-2 rounded-full bg-green-500"></span>
-                                        POLLS OPEN
+                                        <span className={`w-2 h-2 rounded-full ${activeElection && activeElection.isVotingEnabled ? 'bg-green-500' : 'bg-slate-400'}`}></span>
+                                        {activeElection && activeElection.isVotingEnabled
+                                          ? 'POLLS OPEN'
+                                          : scheduledElection
+                                            ? `OPENS ${scheduledElection.startDate}`
+                                            : 'POLLS CLOSED'}
                                     </div>
                                 </div>
                                 

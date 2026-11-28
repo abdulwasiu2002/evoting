@@ -1,4 +1,8 @@
 -- ==============================================================================
+-- DEPRECATED — DO NOT EXECUTE IN PRODUCTION
+-- Superseded by numbered migrations 01 through 06.
+-- Kept for historical reference only (contains permissive anon ALL policy).
+-- ==============================================================================
 -- NACOS E-VOTING SYSTEM — NON-DESTRUCTIVE ELECTIONS SCHEMA CACHE FIX
 -- Safe for Live Production: Preserves All Existing Records & Tables
 -- ==============================================================================

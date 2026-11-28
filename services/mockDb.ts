@@ -128,7 +128,7 @@ export interface IDatabaseService {
   // Elections
   getElections(): Promise<Election[]>;
   getElection(id: string): Promise<Election | null>;
-  getActiveElection(): Promise<Election>;
+  getActiveElection(): Promise<Election | null>;
   createElection(adminId: string, data: Omit<Election, 'createdAt' | 'updatedAt'>): Promise<Election>;
   updateElection(adminId: string, election: Partial<Election> & { id: string }): Promise<Election>;
   deleteElection(adminId: string, electionId: string): Promise<void>;
@@ -155,17 +155,23 @@ export interface IDatabaseService {
   getPositions(electionId?: string): Promise<Position[]>;
   addPosition(adminId: string, name: string, price: number, level: string, electionId?: string): Promise<Position>;
   removePosition(adminId: string, name: string, electionId?: string): Promise<void>;
+  syncElectionPositions(adminId: string, electionId: string, desiredPositions: Position[]): Promise<void>;
   
-  // Auth
-  login(matricNo: string, password: string): Promise<User>;
+  // Auth & Session
+  login(matricNoOrEmail: string, password: string): Promise<User>;
   register(data: Omit<User, 'id' | 'role' | 'status' | 'createdAt'>): Promise<User>;
+  requestPasswordReset(identifierOrEmail: string): Promise<{ message: string }>;
+  completePasswordReset(newPassword: string): Promise<void>;
+  claimLegacyAccount(matricNo: string, legacyPassword: string, email: string, newPassword: string): Promise<{ message: string }>;
+  getCurrentSessionUser(): Promise<User | null>;
+  logout(): Promise<void>;
   getPendingUsers(): Promise<User[]>;
   processRegistration(adminId: string, userId: string, approved: boolean, reason?: string): Promise<void>;
   
   // Aspirants
   registerAspirant(data: Omit<Aspirant, 'id' | 'status' | 'createdAt' | 'paymentStatus'>, electionId?: string): Promise<Aspirant>;
   registerAspirantUser(data: {
-      fullName: string, matricNo: string, department: string, level: string, passwordHash: string, idCardUrl: string,
+      fullName: string, matricNo: string, email?: string, department: string, level: string, passwordHash: string, idCardUrl: string,
       position: string, cgpa: string, manifesto: string, passportUrl: string, resultUrl: string, address: string, phone: string
   }, electionId?: string): Promise<void>;
   getAspirants(electionId?: string): Promise<Aspirant[]>;
@@ -263,13 +269,6 @@ export class MockDB implements IDatabaseService {
       const storage = this.getStorage();
       if (!storage.getItem(ELECTIONS_KEY)) {
         storage.setItem(ELECTIONS_KEY, JSON.stringify([DEFAULT_ELECTION]));
-      } else {
-        // Ensure default baseline exists
-        const elections = this.getItems<Election>(ELECTIONS_KEY);
-        if (!elections.some(e => e.id === DEFAULT_ELECTION_ID)) {
-          elections.unshift(DEFAULT_ELECTION);
-          this.setItems(ELECTIONS_KEY, elections);
-        }
       }
 
       if (!storage.getItem(USERS_KEY)) {
@@ -362,11 +361,7 @@ export class MockDB implements IDatabaseService {
   async getElections(): Promise<Election[]> {
     await delay(150);
     const elections = this.getItems<Election>(ELECTIONS_KEY);
-    if (!elections || elections.length === 0) {
-      this.setItems(ELECTIONS_KEY, [DEFAULT_ELECTION]);
-      return [DEFAULT_ELECTION];
-    }
-    return elections;
+    return elections || [];
   }
 
   async getElection(id: string): Promise<Election | null> {
@@ -374,13 +369,9 @@ export class MockDB implements IDatabaseService {
     return elections.find(e => e.id === id) || null;
   }
 
-  async getActiveElection(): Promise<Election> {
+  async getActiveElection(): Promise<Election | null> {
     const elections = await this.getElections();
-    const live = elections.find(e => e.status === 'live');
-    if (live) return live;
-    const scheduled = elections.find(e => e.status === 'scheduled');
-    if (scheduled) return scheduled;
-    return elections[0] || DEFAULT_ELECTION;
+    return elections.find(e => e.status === 'live') || null;
   }
 
   async createElection(adminId: string, data: Omit<Election, 'createdAt' | 'updatedAt'>): Promise<Election> {
@@ -390,8 +381,11 @@ export class MockDB implements IDatabaseService {
       throw new Error(`Election with ID "${data.id}" already exists.`);
     }
 
+    const sessionVal = data.academicSession || data.session || '2025/2026';
     const newElection: Election = {
       ...data,
+      academicSession: sessionVal,
+      session: sessionVal,
       createdAt: Date.now(),
       updatedAt: Date.now(),
       createdBy: adminId
@@ -402,6 +396,7 @@ export class MockDB implements IDatabaseService {
       elections.forEach(e => {
         if (e.status === 'live') {
           e.status = 'closed';
+          e.isVotingEnabled = false;
           e.updatedAt = Date.now();
         }
       });
@@ -424,15 +419,18 @@ export class MockDB implements IDatabaseService {
       elections.forEach(e => {
         if (e.id !== election.id && e.status === 'live') {
           e.status = 'closed';
+          e.isVotingEnabled = false;
           e.updatedAt = Date.now();
         }
       });
     }
 
+    const resolvedSession = election.academicSession || election.session || elections[idx].academicSession || elections[idx].session || '2025/2026';
     const updated: Election = {
       ...elections[idx],
       ...election,
-      academicSession: election.academicSession || election.session || elections[idx].academicSession || elections[idx].session,
+      academicSession: resolvedSession,
+      session: resolvedSession,
       updatedAt: Date.now()
     };
     elections[idx] = updated;
@@ -498,7 +496,12 @@ export class MockDB implements IDatabaseService {
         electionId: election.id
       };
     }
-    return this.getItem<ElectionSettings>(SETTINGS_KEY) || defaultSettings;
+    return {
+      startDate: '',
+      endDate: '',
+      isVotingEnabled: false,
+      electionId: targetElectionId
+    };
   }
 
   async getElectionStats(electionId?: string): Promise<{
@@ -536,18 +539,22 @@ export class MockDB implements IDatabaseService {
   async updateElectionSettings(adminId: string, settings: ElectionSettings, electionId?: string): Promise<ElectionSettings> {
     await delay(200);
     const targetElectionId = electionId || settings.electionId || DEFAULT_ELECTION_ID;
-    this.setItem(SETTINGS_KEY, settings);
-
     const elections = this.getItems<Election>(ELECTIONS_KEY);
     const idx = elections.findIndex(e => e.id === targetElectionId);
-    if (idx !== -1) {
-      elections[idx].startDate = settings.startDate;
-      elections[idx].endDate = settings.endDate;
-      elections[idx].isVotingEnabled = settings.isVotingEnabled;
-      elections[idx].updatedAt = Date.now();
-      this.setItems(ELECTIONS_KEY, elections);
+    if (idx === -1) {
+      throw new Error(`Election "${targetElectionId}" not found.`);
     }
-    return settings;
+    elections[idx].startDate = settings.startDate;
+    elections[idx].endDate = settings.endDate;
+    elections[idx].isVotingEnabled = settings.isVotingEnabled && elections[idx].status === 'live';
+    elections[idx].updatedAt = Date.now();
+    this.setItems(ELECTIONS_KEY, elections);
+    this.addAudit(adminId, UserRole.ADMIN, 'settings_updated', `Updated election settings for ${targetElectionId}`, targetElectionId, targetElectionId);
+    return {
+      ...settings,
+      isVotingEnabled: elections[idx].isVotingEnabled,
+      electionId: targetElectionId
+    };
   }
 
   // --- DEPARTMENTS ---
@@ -596,17 +603,64 @@ export class MockDB implements IDatabaseService {
 
   async removePosition(adminId: string, name: string, electionId?: string): Promise<void> {
     const targetElectionId = electionId || DEFAULT_ELECTION_ID;
+    const candidates = this.getItems<Candidate>(CANDIDATES_KEY).filter(
+      c => (c.electionId || DEFAULT_ELECTION_ID) === targetElectionId && c.position.toLowerCase() === name.toLowerCase()
+    );
+    const aspirants = this.getItems<Aspirant>(ASPIRANTS_KEY).filter(
+      a => (a.electionId || DEFAULT_ELECTION_ID) === targetElectionId && a.position.toLowerCase() === name.toLowerCase()
+    );
+    const votes = this.getItems<Vote>(VOTES_KEY).filter(
+      v => (v.electionId || DEFAULT_ELECTION_ID) === targetElectionId && v.position.toLowerCase() === name.toLowerCase()
+    );
+    if (candidates.length > 0 || aspirants.length > 0 || votes.length > 0) {
+      throw new Error(`Cannot remove position "${name}" because candidates, aspirants, or votes exist for it in this election.`);
+    }
+
     let positions = this.getItems<Position>(POSITIONS_KEY);
     positions = positions.filter(p => !(p.name === name && (p.electionId || DEFAULT_ELECTION_ID) === targetElectionId));
     this.setItems(POSITIONS_KEY, positions);
     this.addAudit(adminId, UserRole.ADMIN, 'position_removed', `Removed position ${name} from election`, undefined, targetElectionId);
   }
 
+  async syncElectionPositions(adminId: string, electionId: string, desiredPositions: Position[]): Promise<void> {
+    const allPositions = this.getItems<Position>(POSITIONS_KEY);
+    const currentForElection = allPositions.filter(p => (p.electionId || DEFAULT_ELECTION_ID) === electionId);
+
+    // Block removal of any position currently referenced by candidates/aspirants/votes
+    for (const oldPos of currentForElection) {
+      const stillPresent = desiredPositions.some(d => d.name.toLowerCase() === oldPos.name.toLowerCase());
+      if (!stillPresent) {
+        await this.removePosition(adminId, oldPos.name, electionId);
+      }
+    }
+
+    // Re-read after removals, then update existing or insert new positions
+    const remaining = this.getItems<Position>(POSITIONS_KEY).filter(
+      p => (p.electionId || DEFAULT_ELECTION_ID) !== electionId
+    );
+    const updatedForElection: Position[] = desiredPositions.map(d => {
+      const prev = currentForElection.find(p => p.name.toLowerCase() === d.name.toLowerCase());
+      return {
+        id: prev?.id || `pos-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: d.name.trim(),
+        price: Number(d.price) || 0,
+        eligibleLevel: d.eligibleLevel || 'All',
+        electionId
+      };
+    });
+
+    this.setItems(POSITIONS_KEY, [...remaining, ...updatedForElection]);
+    this.addAudit(adminId, UserRole.ADMIN, 'positions_synced', `Synchronized ${updatedForElection.length} positions`, electionId, electionId);
+  }
+
   // --- AUTH ---
-  async login(matricNo: string, password: string): Promise<User> {
+  async login(matricNoOrEmail: string, password: string): Promise<User> {
     await delay(400);
+    const key = matricNoOrEmail.trim().toLowerCase();
     const users = this.getItems<User>(USERS_KEY);
-    const user = users.find(u => u.matricNo === matricNo && u.passwordHash === password);
+    const user = users.find(
+      u => (u.matricNo.toLowerCase() === key || (u.email && u.email.toLowerCase() === key)) && u.passwordHash === password
+    );
     
     if (!user) throw new Error('Invalid credentials');
     
@@ -615,6 +669,45 @@ export class MockDB implements IDatabaseService {
         throw new Error('Account pending approval');
     }
     return user;
+  }
+
+  async requestPasswordReset(identifierOrEmail: string): Promise<{ message: string }> {
+    await delay(200);
+    const key = identifierOrEmail.trim().toLowerCase();
+    const users = this.getItems<User>(USERS_KEY);
+    const found = users.find(u => u.matricNo.toLowerCase() === key || (u.email && u.email.toLowerCase() === key));
+    if (!found) {
+      throw new Error('No registered account matched that identifier.');
+    }
+    return { message: `Password reset instructions prepared for ${found.email || found.matricNo} (Demo Mode).` };
+  }
+
+  async completePasswordReset(newPassword: string): Promise<void> {
+    await delay(200);
+    if (!newPassword || newPassword.length < 6) {
+      throw new Error('Password must be at least 6 characters.');
+    }
+  }
+
+  async claimLegacyAccount(matricNo: string, legacyPassword: string, email: string, newPassword: string): Promise<{ message: string }> {
+    await delay(200);
+    const users = this.getItems<User>(USERS_KEY);
+    const idx = users.findIndex(u => u.matricNo.toLowerCase() === matricNo.trim().toLowerCase());
+    if (idx === -1 || users[idx].passwordHash !== legacyPassword) {
+      throw new Error('Invalid matric number or legacy password.');
+    }
+    users[idx].email = email.trim();
+    users[idx].passwordHash = newPassword;
+    this.setItems(USERS_KEY, users);
+    return { message: 'Legacy account claimed and updated (Demo Mode).' };
+  }
+
+  async getCurrentSessionUser(): Promise<User | null> {
+    return null;
+  }
+
+  async logout(): Promise<void> {
+    // Handled via sessionService in Demo Mode
   }
 
   async register(data: Omit<User, 'id' | 'role' | 'status' | 'createdAt'>): Promise<User> {
@@ -703,12 +796,19 @@ export class MockDB implements IDatabaseService {
   }
 
   async registerAspirantUser(data: {
-      fullName: string, matricNo: string, department: string, level: string, passwordHash: string, idCardUrl: string,
+      fullName: string, matricNo: string, email?: string, department: string, level: string, passwordHash: string, idCardUrl: string,
       position: string, cgpa: string, manifesto: string, passportUrl: string, resultUrl: string, address: string, phone: string
   }, electionId?: string): Promise<void> {
+      const targetElectionId = electionId || DEFAULT_ELECTION_ID;
+      const election = await this.getElection(targetElectionId);
+      if (election && (election.aspirantRegistrationOpen === false || election.status === 'closed' || election.status === 'archived')) {
+        throw new Error(`Aspirant registration is closed for "${election.title}".`);
+      }
+
       await this.register({
           fullName: data.fullName,
           matricNo: data.matricNo,
+          email: data.email,
           department: data.department,
           level: data.level,
           passwordHash: data.passwordHash,
@@ -727,7 +827,7 @@ export class MockDB implements IDatabaseService {
           resultUrl: data.resultUrl,
           address: data.address,
           phone: data.phone
-      }, electionId);
+      }, targetElectionId);
   }
 
   async getAspirants(electionId?: string): Promise<Aspirant[]> {
@@ -1094,22 +1194,21 @@ export class SupabaseDB implements IDatabaseService {
         .maybeSingle();
 
       if (error || !data) {
-        if (id === DEFAULT_ELECTION_ID) return DEFAULT_ELECTION;
         return null;
       }
       return this.mapElection(data);
     } catch {
-      if (id === DEFAULT_ELECTION_ID) return DEFAULT_ELECTION;
       return null;
     }
   }
 
-  async getActiveElection(): Promise<Election> {
+  async getActiveElection(): Promise<Election | null> {
     try {
       const { data, error } = await supabase
         .from('elections')
         .select('*')
         .eq('status', 'live')
+        .order('updated_at', { ascending: false })
         .limit(1)
         .maybeSingle();
 
@@ -1119,21 +1218,26 @@ export class SupabaseDB implements IDatabaseService {
     } catch (e) {
       console.warn("Could not query live election:", e);
     }
-    return DEFAULT_ELECTION;
+    return null;
   }
 
   async createElection(adminId: string, data: Omit<Election, 'createdAt' | 'updatedAt'>): Promise<Election> {
-    const sessionVal = data.academicSession || data.session || '2024/2025';
+    const academicSession = (data.academicSession || data.session || '').trim();
+    if (!academicSession) {
+      throw new Error('Academic session is required.');
+    }
+
+    const now = Date.now();
+    const isVotingEnabled = data.status === 'live' ? Boolean(data.isVotingEnabled) : false;
     const payload = {
       id: data.id,
-      title: data.title,
-      academic_session: sessionVal,
-      session: sessionVal,
-      description: data.description,
+      title: data.title.trim(),
+      academic_session: academicSession,
+      description: data.description || '',
       start_date: data.startDate,
       end_date: data.endDate,
       status: data.status,
-      is_voting_enabled: data.isVotingEnabled,
+      is_voting_enabled: isVotingEnabled,
       eligible_levels: data.eligibleLevels || ['All'],
       eligible_departments: data.eligibleDepartments || ['All'],
       aspirant_registration_open: data.aspirantRegistrationOpen ?? true,
@@ -1141,63 +1245,69 @@ export class SupabaseDB implements IDatabaseService {
       min_cgpa_requirement: data.minCgpaRequirement || '2.50',
       allow_concurrent_live: !!data.allowConcurrentLive,
       created_by: adminId,
-      created_at: Date.now(),
-      updated_at: Date.now()
+      created_at: now,
+      updated_at: now
     };
 
-    // If live and concurrent live is not allowed, close others
     if (data.status === 'live' && !data.allowConcurrentLive) {
-      try {
-        await supabase.from('elections').update({ status: 'closed', updated_at: Date.now() }).eq('status', 'live').neq('id', data.id);
-      } catch (err) {
-        console.warn("Error updating active election status:", err);
+      const { error: closeErr } = await supabase
+        .from('elections')
+        .update({ status: 'closed', is_voting_enabled: false, updated_at: now })
+        .eq('status', 'live')
+        .neq('id', data.id);
+      if (closeErr) {
+        throw new Error(`Database Error while closing existing live election: ${closeErr.message}`);
       }
     }
 
-    // Resilient insert: strips missing column if PostgREST schema cache has not yet reloaded it
-    let currentPayload: any = { ...payload };
-    let inserted: any = null;
-    let lastError: any = null;
+    const { data: resData, error: resError } = await supabase
+      .from('elections')
+      .insert(payload)
+      .select();
 
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const { data: resData, error: resError } = await supabase.from('elections').insert(currentPayload).select();
-      if (!resError && resData && resData.length > 0) {
-        inserted = resData[0];
-        break;
-      }
-      lastError = resError;
-      const match = resError?.message?.match(/Could not find the '([^']+)' column of 'elections'/i);
-      if (match && match[1] && currentPayload.hasOwnProperty(match[1])) {
-        console.warn(`[SupabaseDB] Schema cache missing column '${match[1]}'. Retrying insert without this field...`);
-        delete currentPayload[match[1]];
-      } else {
-        break;
-      }
+    if (resError || !resData || resData.length === 0) {
+      const detailMsg = resError?.details ? ` (${resError.details})` : '';
+      const hintMsg = resError?.hint ? ` Hint: ${resError.hint}` : '';
+      throw new Error(`Database Error: ${resError?.message || 'Failed to create election'}${detailMsg}${hintMsg}`);
     }
 
-    if (!inserted) {
-      const detailMsg = lastError?.details ? ` (${lastError.details})` : '';
-      const hintMsg = lastError?.hint ? ` Hint: ${lastError.hint}` : '';
-      throw new Error(`Database Error: ${lastError?.message || 'Failed to create election'}${detailMsg}${hintMsg}. (Ensure multi_election_schema.sql has been executed in Supabase).`);
+    const inserted = resData[0];
+
+    // Keep 1-to-1 election_settings row synchronized
+    const { error: settingsErr } = await supabase
+      .from('election_settings')
+      .upsert(
+        {
+          election_id: inserted.id,
+          start_date: inserted.start_date,
+          end_date: inserted.end_date,
+          is_voting_enabled: inserted.status === 'live' && Boolean(inserted.is_voting_enabled),
+          updated_at: now
+        },
+        { onConflict: 'election_id' }
+      );
+    if (settingsErr) {
+      throw new Error(`Election created, but failed to initialize election_settings: ${settingsErr.message}`);
     }
 
-    this.logAudit(adminId, UserRole.ADMIN, 'election_created', `Created election ${data.title}`, data.id);
+    await this.logAudit(adminId, UserRole.ADMIN, 'election_created', `Created election ${data.title}`, data.id, data.id);
     return this.mapElection(inserted);
   }
 
   async updateElection(adminId: string, election: Partial<Election> & { id: string }): Promise<Election> {
-    const sessionVal = election.academicSession || election.session;
-    const payload: any = { updated_at: Date.now() };
-    if (election.title !== undefined) payload.title = election.title;
-    if (sessionVal !== undefined) {
-      payload.academic_session = sessionVal;
-      payload.session = sessionVal;
-    }
+    const academicSession = election.academicSession || election.session;
+    const now = Date.now();
+    const payload: Record<string, any> = { updated_at: now };
+
+    if (election.title !== undefined) payload.title = election.title.trim();
+    if (academicSession !== undefined) payload.academic_session = academicSession.trim();
     if (election.description !== undefined) payload.description = election.description;
     if (election.startDate !== undefined) payload.start_date = election.startDate;
     if (election.endDate !== undefined) payload.end_date = election.endDate;
     if (election.status !== undefined) payload.status = election.status;
-    if (election.isVotingEnabled !== undefined) payload.is_voting_enabled = election.isVotingEnabled;
+    if (election.isVotingEnabled !== undefined) {
+      payload.is_voting_enabled = election.status && election.status !== 'live' ? false : election.isVotingEnabled;
+    }
     if (election.eligibleLevels !== undefined) payload.eligible_levels = election.eligibleLevels;
     if (election.eligibleDepartments !== undefined) payload.eligible_departments = election.eligibleDepartments;
     if (election.aspirantRegistrationOpen !== undefined) payload.aspirant_registration_open = election.aspirantRegistrationOpen;
@@ -1206,124 +1316,75 @@ export class SupabaseDB implements IDatabaseService {
     if (election.allowConcurrentLive !== undefined) payload.allow_concurrent_live = election.allowConcurrentLive;
 
     if (election.status === 'live' && !election.allowConcurrentLive) {
-      await supabase.from('elections').update({ status: 'closed', updated_at: Date.now() }).eq('status', 'live').neq('id', election.id);
-    }
-
-    // Resilient update: handles schema cache delay and zero-row RLS / missing record state
-    let currentPayload: any = { ...payload };
-    let data: any = null;
-    let lastError: any = null;
-
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const { data: resData, error: resError } = await supabase
+      const { error: closeErr } = await supabase
         .from('elections')
-        .update(currentPayload)
-        .eq('id', election.id)
-        .select();
-
-      if (!resError && resData && resData.length > 0) {
-        data = resData[0];
-        break;
+        .update({ status: 'closed', is_voting_enabled: false, updated_at: now })
+        .eq('status', 'live')
+        .neq('id', election.id);
+      if (closeErr) {
+        throw new Error(`Database Error while closing existing live election: ${closeErr.message}`);
       }
-
-      if (resError) {
-        lastError = resError;
-        const match = resError?.message?.match(/Could not find the '([^']+)' column of 'elections'/i);
-        if (match && match[1] && currentPayload.hasOwnProperty(match[1])) {
-          console.warn(`[SupabaseDB] Schema cache missing column '${match[1]}'. Retrying update without this field...`);
-          delete currentPayload[match[1]];
-          continue;
-        }
-        break;
-      }
-
-      // If no error was thrown but resData is empty array: 0 rows were updated!
-      if (!resError && (!resData || resData.length === 0)) {
-        // Check if the record actually exists in the database table
-        const { data: existingRows, error: checkErr } = await supabase
-          .from('elections')
-          .select('id')
-          .eq('id', election.id);
-
-        if (!checkErr && (!existingRows || existingRows.length === 0)) {
-          // Row does not exist in public.elections table.
-          // Safely insert it with full election configuration so it becomes permanent:
-          const finalSession = sessionVal || '2024/2025';
-          const insertPayload: any = {
-            id: election.id,
-            title: election.title || 'Untitled Election',
-            academic_session: finalSession,
-            session: finalSession,
-            description: election.description || '',
-            start_date: election.startDate || new Date().toISOString().split('T')[0],
-            end_date: election.endDate || new Date(Date.now() + 7 * 86400000).toISOString().split('T')[0],
-            status: election.status || 'draft',
-            is_voting_enabled: election.isVotingEnabled ?? (election.status === 'live'),
-            eligible_levels: election.eligibleLevels || ['All'],
-            eligible_departments: election.eligibleDepartments || ['All'],
-            aspirant_registration_open: election.aspirantRegistrationOpen ?? true,
-            aspirant_fee_required: election.aspirantFeeRequired ?? true,
-            min_cgpa_requirement: election.minCgpaRequirement || '2.50',
-            allow_concurrent_live: !!election.allowConcurrentLive,
-            created_by: adminId,
-            created_at: Date.now(),
-            updated_at: Date.now()
-          };
-
-          const { data: insertedRows, error: insertErr } = await supabase
-            .from('elections')
-            .insert(insertPayload)
-            .select();
-
-          if (!insertErr && insertedRows && insertedRows.length > 0) {
-            data = insertedRows[0];
-            break;
-          }
-          if (insertErr) {
-            lastError = insertErr;
-            break;
-          }
-        } else {
-          lastError = new Error(
-            `Update affected 0 rows for election "${election.id}". Row Level Security (RLS) on 'public.elections' may be blocking updates for the anon role. Please execute 05_authentication_and_rls.sql in Supabase to grant anon update permissions.`
-          );
-          break;
-        }
-      }
-      break;
     }
 
-    if (!data) {
-      const detailMsg = lastError?.details ? ` (${lastError.details})` : '';
-      const hintMsg = lastError?.hint ? ` Hint: ${lastError.hint}` : '';
-      throw new Error(`Database Error: ${lastError?.message || 'Failed to update election'}${detailMsg}${hintMsg}`);
+    const { data: resData, error: resError } = await supabase
+      .from('elections')
+      .update(payload)
+      .eq('id', election.id)
+      .select();
+
+    if (resError) {
+      const detailMsg = resError.details ? ` (${resError.details})` : '';
+      const hintMsg = resError.hint ? ` Hint: ${resError.hint}` : '';
+      throw new Error(`Database Error: ${resError.message}${detailMsg}${hintMsg}`);
     }
 
-    this.logAudit(adminId, UserRole.ADMIN, 'election_updated', `Updated election ${election.title || election.id}`, election.id);
-    return this.mapElection(data);
+    if (!resData || resData.length === 0) {
+      throw new Error(`Election update affected 0 rows for ID "${election.id}". The record does not exist or admin RLS denied update.`);
+    }
+
+    const updatedRow = resData[0];
+
+    const { error: settingsErr } = await supabase
+      .from('election_settings')
+      .upsert(
+        {
+          election_id: updatedRow.id,
+          start_date: updatedRow.start_date,
+          end_date: updatedRow.end_date,
+          is_voting_enabled: updatedRow.status === 'live' && Boolean(updatedRow.is_voting_enabled),
+          updated_at: now
+        },
+        { onConflict: 'election_id' }
+      );
+    if (settingsErr) {
+      throw new Error(`Failed to synchronize election_settings for "${updatedRow.id}": ${settingsErr.message}`);
+    }
+
+    await this.logAudit(adminId, UserRole.ADMIN, 'election_updated', `Updated election ${updatedRow.title}`, updatedRow.id, updatedRow.id);
+    return this.mapElection(updatedRow);
   }
 
   async deleteElection(adminId: string, electionId: string): Promise<void> {
-    // CRITICAL SAFETY CHECK: Cannot delete election containing votes!
-    try {
-      const { count } = await supabase
-        .from('votes')
-        .select('id', { count: 'exact', head: true })
-        .eq('election_id', electionId);
+    const { count, error: countErr } = await supabase
+      .from('votes')
+      .select('id', { count: 'exact', head: true })
+      .eq('election_id', electionId);
 
-      if (count && count > 0) {
-        throw new Error("Cannot delete election containing vote records. Please archive the election instead to preserve the permanent audit trail.");
-      }
-    } catch (e: any) {
-      if (e.message && e.message.includes("Cannot delete")) throw e;
+    if (countErr) {
+      throw new Error(`Failed to verify vote records before deletion: ${countErr.message}`);
     }
-
+    if (count && count > 0) {
+      throw new Error("Cannot delete election containing vote records. Please archive the election instead to preserve the permanent audit trail.");
+    }
     if (electionId === DEFAULT_ELECTION_ID) {
-      throw new Error("Cannot delete the primary live NACOS election record. It can only be archived.");
+      throw new Error("Cannot delete the primary historical NACOS election record. It can only be archived.");
     }
 
-    await supabase.from('elections').delete().eq('id', electionId);
-    this.logAudit(adminId, UserRole.ADMIN, 'election_deleted', `Deleted draft election ${electionId}`);
+    const { error: delErr } = await supabase.from('elections').delete().eq('id', electionId);
+    if (delErr) {
+      throw new Error(`Database Error: ${delErr.message}`);
+    }
+    await this.logAudit(adminId, UserRole.ADMIN, 'election_deleted', `Deleted draft election ${electionId}`, electionId, electionId);
   }
 
   async archiveElection(adminId: string, electionId: string): Promise<Election> {
@@ -1331,31 +1392,36 @@ export class SupabaseDB implements IDatabaseService {
   }
 
   async setElectionStatus(adminId: string, electionId: string, status: ElectionStatus): Promise<Election> {
-    return this.updateElection(adminId, { 
-      id: electionId, 
-      status,
-      isVotingEnabled: status === 'live'
+    const { data, error } = await supabase.rpc('set_election_status_atomic', {
+      p_election_id: electionId,
+      p_new_status: status
     });
+
+    if (error || !data) {
+      throw new Error(error?.message || `Failed to update status for election "${electionId}". Ensure migration 04 is applied and admin session is authenticated.`);
+    }
+
+    return this.mapElection(data);
   }
 
   private mapElection(e: any): Election {
-    const sessionVal = e.academic_session || e.session || '2024/2025';
+    const sessionVal = e.academic_session || e.session || '';
     return {
       id: e.id,
       title: e.title,
-      session: sessionVal,
       academicSession: sessionVal,
+      session: sessionVal,
       description: e.description || '',
       startDate: e.start_date,
       endDate: e.end_date,
       status: e.status,
-      isVotingEnabled: !!e.is_voting_enabled,
+      isVotingEnabled: Boolean(e.is_voting_enabled),
       eligibleLevels: e.eligible_levels || ['All'],
       eligibleDepartments: e.eligible_departments || ['All'],
       aspirantRegistrationOpen: e.aspirant_registration_open !== false,
       aspirantFeeRequired: e.aspirant_fee_required !== false,
       minCgpaRequirement: e.min_cgpa_requirement || '2.50',
-      allowConcurrentLive: !!e.allow_concurrent_live,
+      allowConcurrentLive: Boolean(e.allow_concurrent_live),
       createdAt: Number(e.created_at) || Date.now(),
       updatedAt: Number(e.updated_at) || Date.now(),
       createdBy: e.created_by
@@ -1365,56 +1431,47 @@ export class SupabaseDB implements IDatabaseService {
   // --- SETTINGS & STATS ---
   async getElectionSettings(electionId?: string): Promise<ElectionSettings> {
     const t0 = performance.now();
+    const targetId = electionId || '';
+    if (!targetId) {
+      return { startDate: '', endDate: '', isVotingEnabled: false, electionId: '' };
+    }
+
     try {
-      const targetId = electionId || DEFAULT_ELECTION_ID;
-      // 1. Authoritative single source of truth: public.elections
-      const { data: elData, error: elErr } = await supabase
-        .from('elections')
-        .select('start_date, end_date, is_voting_enabled, id')
-        .eq('id', targetId)
-        .maybeSingle();
+      const [{ data: elData, error: elErr }, { data: esData, error: esErr }] = await Promise.all([
+        supabase
+          .from('elections')
+          .select('id, status, start_date, end_date, is_voting_enabled')
+          .eq('id', targetId)
+          .maybeSingle(),
+        supabase
+          .from('election_settings')
+          .select('election_id, start_date, end_date, is_voting_enabled')
+          .eq('election_id', targetId)
+          .maybeSingle()
+      ]);
 
-      if (!elErr && elData) {
-        const mapped = {
-          startDate: elData.start_date,
-          endDate: elData.end_date,
-          isVotingEnabled: !!elData.is_voting_enabled,
-          electionId: elData.id
-        };
-        logPerfMetrics('getElectionSettings (elections table)', performance.now() - t0, mapped);
-        return mapped;
+      if (elErr || !elData) {
+        const failClosed: ElectionSettings = { startDate: '', endDate: '', isVotingEnabled: false, electionId: targetId };
+        logPerfMetrics('getElectionSettings (fail-closed)', performance.now() - t0, failClosed);
+        return failClosed;
       }
 
-      // 2. Fallback to settings table if election record not found
-      const { data, error } = await supabase.from('settings').select('*').eq('election_id', targetId).maybeSingle();
-      if (!error && data) {
-        const mapped = {
-          startDate: data.start_date,
-          endDate: data.end_date,
-          isVotingEnabled: data.is_voting_enabled,
-          electionId: data.election_id || targetId
-        };
-        logPerfMetrics('getElectionSettings (settings table)', performance.now() - t0, mapped);
-        return mapped;
-      }
+      const votingEnabled =
+        elData.status === 'live' &&
+        Boolean(elData.is_voting_enabled) &&
+        (esErr || !esData ? true : Boolean(esData.is_voting_enabled));
 
-      // 3. Fallback to single row in settings table
-      const { data: baseData } = await supabase.from('settings').select('*').limit(1).maybeSingle();
-      if (baseData) {
-        const mapped = {
-          startDate: baseData.start_date,
-          endDate: baseData.end_date,
-          isVotingEnabled: baseData.is_voting_enabled,
-          electionId: targetId
-        };
-        logPerfMetrics('getElectionSettings (settings single)', performance.now() - t0, mapped);
-        return mapped;
-      }
-      return defaultSettings;
+      const mapped: ElectionSettings = {
+        startDate: esData?.start_date || elData.start_date || '',
+        endDate: esData?.end_date || elData.end_date || '',
+        isVotingEnabled: votingEnabled,
+        electionId: elData.id
+      };
+      logPerfMetrics('getElectionSettings (scoped)', performance.now() - t0, mapped);
+      return mapped;
     } catch (e) {
-      console.error("Connection Error:", e);
-      logPerfMetrics('getElectionSettings', performance.now() - t0, defaultSettings);
-      return defaultSettings;
+      console.error("Failed to fetch election settings (failing closed):", e);
+      return { startDate: '', endDate: '', isVotingEnabled: false, electionId: targetId };
     }
   }
 
@@ -1428,146 +1485,118 @@ export class SupabaseDB implements IDatabaseService {
       const t0 = performance.now();
       const targetId = electionId || DEFAULT_ELECTION_ID;
 
-      // 1. Try atomic PostgreSQL RPC get_election_analytics if provisioned
-      try {
-        const { data: rpcData, error: rpcErr } = await supabase.rpc('get_election_analytics', {
-          p_election_id: targetId
-        });
-        if (!rpcErr && rpcData) {
-          const stats = {
-            totalApproved: Number(rpcData.total_approved) || 0,
-            totalRejected: Number(rpcData.total_rejected) || 0,
-            totalPending: Number(rpcData.total_pending) || 0,
-            totalVotesCast: Number(rpcData.total_votes_cast) || 0,
-            distinctVoters: Number(rpcData.distinct_voters) || 0
-          };
-          logPerfMetrics('getElectionStats (rpc)', performance.now() - t0, stats);
-          return stats;
-        }
-      } catch {
-        // Fallback to client queries
-      }
-      
-      const pApproved = supabase.from('users').select('id', { count: 'exact', head: true }).eq('role', 'student').eq('status', 'approved');
-      const pRejected = supabase.from('users').select('id', { count: 'exact', head: true }).eq('role', 'student').eq('status', 'rejected');
-      const pPending = supabase.from('users').select('id', { count: 'exact', head: true }).eq('role', 'student').eq('status', 'pending');
-      
-      // Scoped votes count
-      let votesQuery = supabase.from('votes').select('id', { count: 'exact', head: true });
-      if (targetId === DEFAULT_ELECTION_ID) {
-        votesQuery = votesQuery.or(`election_id.eq.${DEFAULT_ELECTION_ID},election_id.is.null`);
-      } else {
-        votesQuery = votesQuery.eq('election_id', targetId);
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('get_election_analytics', {
+        p_election_id: targetId
+      });
+      if (!rpcErr && rpcData) {
+        const stats = {
+          totalApproved: Number(rpcData.total_approved) || 0,
+          totalRejected: Number(rpcData.total_rejected) || 0,
+          totalPending: Number(rpcData.total_pending) || 0,
+          totalVotesCast: Number(rpcData.total_votes_cast) || 0,
+          distinctVoters: Number(rpcData.distinct_voters) || 0
+        };
+        logPerfMetrics('getElectionStats (rpc)', performance.now() - t0, stats);
+        return stats;
       }
 
-      let allStudentIds: string[] = [];
-      let page = 0;
-      const limit = 1000;
-      while (true) {
-        let pageQuery = supabase.from('votes').select('student_id');
-        if (targetId === DEFAULT_ELECTION_ID) {
-          pageQuery = pageQuery.or(`election_id.eq.${DEFAULT_ELECTION_ID},election_id.is.null`);
-        } else {
-          pageQuery = pageQuery.eq('election_id', targetId);
-        }
-        const { data, error } = await pageQuery.range(page * limit, (page + 1) * limit - 1);
-        
-        if (error || !data) break;
-        allStudentIds = allStudentIds.concat(data.map((v: any) => v.student_id));
-        if (data.length < limit) break;
-        page++;
-      }
-      
-      const votingStudentIds = Array.from(new Set(allStudentIds));
-      
-      // Fetch all approved students directly
-      const { data: approvedUsers } = await supabase.from('users').select('id').eq('role', 'student').eq('status', 'approved');
-      const approvedIds = new Set((approvedUsers || []).map(u => u.id));
-      
-      const distinctVoters = votingStudentIds.filter(id => approvedIds.has(id)).length;
-      
-      const [resApp, resRej, resPend, resVotes] = await Promise.all([pApproved, pRejected, pPending, votesQuery]);
-      
-      const stats = {
-          totalApproved: resApp.count || 0,
-          totalRejected: resRej.count || 0,
-          totalPending: resPend.count || 0,
-          totalVotesCast: resVotes.count || 0,
-          distinctVoters
-      };
-      logPerfMetrics('getElectionStats', performance.now() - t0, stats);
-      return stats;
+      throw new Error(rpcErr?.message || 'Failed to compute election analytics via get_election_analytics RPC.');
   }
 
   async updateElectionSettings(adminId: string, settings: ElectionSettings, electionId?: string): Promise<ElectionSettings> {
-    const targetId = electionId || settings.electionId || DEFAULT_ELECTION_ID;
+    const targetId = electionId || settings.electionId;
+    if (!targetId) {
+      throw new Error('Target election ID is required to update election settings.');
+    }
 
-    // Update authoritative public.elections table
-    try {
-      await supabase.from('elections').update({
+    const { data: existingElection, error: fetchErr } = await supabase
+      .from('elections')
+      .select('id, status')
+      .eq('id', targetId)
+      .maybeSingle();
+
+    if (fetchErr || !existingElection) {
+      throw new Error(fetchErr?.message || `Election "${targetId}" not found.`);
+    }
+
+    if (settings.isVotingEnabled && existingElection.status !== 'live') {
+      throw new Error(`Cannot enable voting while election status is "${existingElection.status}". Transition the election to LIVE first.`);
+    }
+
+    const now = Date.now();
+    const { error: updateErr } = await supabase
+      .from('elections')
+      .update({
         start_date: settings.startDate,
         end_date: settings.endDate,
         is_voting_enabled: settings.isVotingEnabled,
-        updated_at: Date.now()
-      }).eq('id', targetId);
-    } catch (e) {
-      console.warn("Could not sync to elections table:", e);
+        updated_at: now
+      })
+      .eq('id', targetId);
+
+    if (updateErr) {
+      throw new Error(`Failed to update election schedule/status: ${updateErr.message}`);
     }
 
-    // Update settings table for backward compatibility
-    const { error } = await supabase.from('settings').upsert({
-      id: 1,
-      start_date: settings.startDate,
-      end_date: settings.endDate,
-      is_voting_enabled: settings.isVotingEnabled,
-      election_id: targetId
-    });
-    if (error) console.warn("Notice: settings table update warning:", error.message);
-    this.logAudit(adminId, UserRole.ADMIN, 'settings_updated', 'Updated election settings', undefined, targetId);
-    return settings;
+    const { error: upsertErr } = await supabase
+      .from('election_settings')
+      .upsert(
+        {
+          election_id: targetId,
+          start_date: settings.startDate,
+          end_date: settings.endDate,
+          is_voting_enabled: settings.isVotingEnabled,
+          updated_at: now
+        },
+        { onConflict: 'election_id' }
+      );
+
+    if (upsertErr) {
+      throw new Error(`Failed to save election_settings: ${upsertErr.message}`);
+    }
+
+    await this.logAudit(adminId, UserRole.ADMIN, 'settings_updated', `Updated settings for election ${targetId}`, targetId, targetId);
+    return { ...settings, electionId: targetId };
   }
 
   async getDepartments(): Promise<string[]> {
-    try {
-        const { data, error } = await supabase.from('departments').select('name');
-        if (error || !data) return seedDepartments;
-        return data.map((d: any) => d.name);
-    } catch (e) {
-        console.warn("Using fallback departments due to DB error", e);
-        return seedDepartments;
+    const { data, error } = await supabase.from('departments').select('name').order('name', { ascending: true });
+    if (error) {
+      throw new Error(`Failed to load departments: ${error.message}`);
     }
+    return (data || []).map((d: any) => d.name);
   }
 
   async addDepartment(adminId: string, name: string): Promise<string> {
     const { error } = await supabase.from('departments').insert({ name });
     if (error) throw new Error(error.message);
+    await this.logAudit(adminId, UserRole.ADMIN, 'department_added', `Added department ${name}`, name);
     return name;
   }
 
   async removeDepartment(adminId: string, name: string): Promise<void> {
-    await supabase.from('departments').delete().eq('name', name);
+    const { error } = await supabase.from('departments').delete().eq('name', name);
+    if (error) throw new Error(error.message);
+    await this.logAudit(adminId, UserRole.ADMIN, 'department_removed', `Removed department ${name}`, name);
   }
 
   async getPositions(electionId?: string): Promise<Position[]> {
     const t0 = performance.now();
     const targetId = electionId || DEFAULT_ELECTION_ID;
-    let query = supabase.from('positions').select('name, price, eligible_level, election_id');
-    
-    const { data, error } = await query;
+    const { data, error } = await supabase
+      .from('positions')
+      .select('name, price, eligible_level, election_id')
+      .eq('election_id', targetId);
+
     if (error) {
       logPerfMetrics('getPositions', performance.now() - t0, []);
-      return [];
+      throw new Error(`Failed to load positions: ${error.message}`);
     }
-    const filtered = (data || []).filter((d: any) => 
-      targetId === DEFAULT_ELECTION_ID 
-        ? (!d.election_id || d.election_id === DEFAULT_ELECTION_ID) 
-        : d.election_id === targetId
-    );
-    const mapped = filtered.map((d: any) => ({
+    const mapped = (data || []).map((d: any) => ({
         name: d.name,
         price: Number(d.price) || 0,
         eligibleLevel: d.eligible_level || 'All',
-        electionId: d.election_id || targetId
+        electionId: d.election_id
     }));
     logPerfMetrics('getPositions', performance.now() - t0, mapped);
     return mapped;
@@ -1582,166 +1611,389 @@ export class SupabaseDB implements IDatabaseService {
          election_id: targetId
      });
     if (error) throw new Error(error.message);
+    await this.logAudit(adminId, UserRole.ADMIN, 'position_added', `Added position ${name}`, name, targetId);
     return { name, price, eligibleLevel: level, electionId: targetId };
   }
 
   async removePosition(adminId: string, name: string, electionId?: string): Promise<void> {
     const targetId = electionId || DEFAULT_ELECTION_ID;
-    await supabase.from('positions').delete().eq('name', name).eq('election_id', targetId);
+    const [{ count: candCount }, { count: aspCount }, { count: voteCount }] = await Promise.all([
+      supabase.from('candidates').select('id', { count: 'exact', head: true }).eq('election_id', targetId).eq('position', name),
+      supabase.from('aspirants').select('id', { count: 'exact', head: true }).eq('election_id', targetId).eq('position', name),
+      supabase.from('votes').select('id', { count: 'exact', head: true }).eq('election_id', targetId).eq('position', name)
+    ]);
+
+    if ((candCount || 0) > 0 || (aspCount || 0) > 0 || (voteCount || 0) > 0) {
+      throw new Error(`Cannot remove position "${name}" because candidates, aspirants, or votes already reference it in this election.`);
+    }
+
+    const { error } = await supabase.from('positions').delete().eq('name', name).eq('election_id', targetId);
+    if (error) throw new Error(error.message);
+    await this.logAudit(adminId, UserRole.ADMIN, 'position_removed', `Removed position ${name}`, name, targetId);
   }
 
-  async login(matricNo: string, password: string): Promise<User> {
-    try {
-      const { data, error } = await supabase.from('users').select('*').eq('matric_no', matricNo).maybeSingle();
+  async syncElectionPositions(adminId: string, electionId: string, desiredPositions: Position[]): Promise<void> {
+    const existingPositions = await this.getPositions(electionId);
 
-      if (error || !data) throw new Error('Invalid credentials (User not found)');
-      if (data.password_hash !== password) throw new Error('Invalid credentials (Wrong password)');
-      if (data.role === UserRole.STUDENT && data.status !== ApprovalStatus.APPROVED) {
-        if (data.status === ApprovalStatus.REJECTED) throw new Error(`Registration rejected: ${data.rejection_reason}`);
-        throw new Error('Account pending approval');
+    // 1. Delete removed positions safely
+    for (const oldPos of existingPositions) {
+      const stillExists = desiredPositions.some(d => d.name.trim().toLowerCase() === oldPos.name.trim().toLowerCase());
+      if (!stillExists) {
+        await this.removePosition(adminId, oldPos.name, electionId);
       }
-      return this.mapUser(data);
-    } catch (e: any) {
-        console.error("Login Error:", e);
-        if (e.message && (e.message.includes("Failed to fetch") || e.message.includes("NetworkError"))) { 
-            throw new Error("Network Error: Could not connect to Database. Check configuration.");
-        }
-        throw new Error(e.message || 'Connection failed');
     }
+
+    // 2. Insert new positions or update existing price / eligible_level
+    for (const pos of desiredPositions) {
+      const cleanName = pos.name.trim();
+      const match = existingPositions.find(ep => ep.name.trim().toLowerCase() === cleanName.toLowerCase());
+      if (!match) {
+        await this.addPosition(adminId, cleanName, Number(pos.price) || 0, pos.eligibleLevel || 'All', electionId);
+      } else if (match.price !== Number(pos.price) || match.eligibleLevel !== (pos.eligibleLevel || 'All')) {
+        const { error: updErr } = await supabase
+          .from('positions')
+          .update({
+            price: Number(pos.price) || 0,
+            eligible_level: pos.eligibleLevel || 'All'
+          })
+          .eq('election_id', electionId)
+          .eq('name', match.name);
+        if (updErr) {
+          throw new Error(`Failed to update position "${match.name}": ${updErr.message}`);
+        }
+      }
+    }
+  }
+
+  async login(matricNoOrEmail: string, password: string): Promise<User> {
+    const identifier = matricNoOrEmail.trim();
+    if (!identifier || !password) {
+      throw new Error('Matric number/email and password are required.');
+    }
+
+    let authEmail = identifier;
+    if (!identifier.includes('@')) {
+      const { data: resolution, error: resErr } = await supabase.rpc('resolve_login_identifier', {
+        p_identifier: identifier
+      });
+      if (resErr) {
+        throw new Error(`Authentication lookup failed: ${resErr.message}`);
+      }
+      if (!resolution || resolution.status === 'not_found') {
+        throw new Error('Invalid credentials.');
+      }
+      if (resolution.status === 'legacy_unlinked') {
+        throw new Error('LEGACY_ACCOUNT_UNLINKED: This account predates email authentication. Please use "Claim Legacy Account" below to link your email and set a secure password.');
+      }
+      authEmail = resolution.email;
+    }
+
+    const { data: authData, error: authErr } = await supabase.auth.signInWithPassword({
+      email: authEmail,
+      password
+    });
+
+    if (authErr || !authData.user) {
+      throw new Error(authErr?.message || 'Invalid credentials.');
+    }
+
+    const { data: userRow, error: profileErr } = await supabase
+      .from('users')
+      .select('id, auth_user_id, full_name, matric_no, email, department, level, role, status, id_card_url, rejection_reason, created_at')
+      .eq('auth_user_id', authData.user.id)
+      .maybeSingle();
+
+    if (profileErr || !userRow) {
+      await supabase.auth.signOut();
+      throw new Error(profileErr?.message || 'Authenticated account has no linked NACOS profile. Contact an administrator.');
+    }
+
+    const mapped = this.mapUser(userRow, authData.user.app_metadata);
+
+    if (mapped.role === UserRole.STUDENT && mapped.status !== ApprovalStatus.APPROVED) {
+      await supabase.auth.signOut();
+      if (mapped.status === ApprovalStatus.REJECTED) {
+        throw new Error(`Registration rejected: ${mapped.rejectionReason || 'Contact ELCOM'}`);
+      }
+      throw new Error('Account pending admin approval. You will be able to sign in once approved.');
+    }
+
+    return mapped;
+  }
+
+  async requestPasswordReset(identifierOrEmail: string): Promise<{ message: string }> {
+    const identifier = identifierOrEmail.trim();
+    if (!identifier) {
+      throw new Error('Please enter your email address or matric number.');
+    }
+
+    let email = identifier;
+    if (!identifier.includes('@')) {
+      const { data: resolution, error: resErr } = await supabase.rpc('resolve_login_identifier', {
+        p_identifier: identifier
+      });
+      if (resErr) {
+        throw new Error(`Could not look up account: ${resErr.message}`);
+      }
+      if (!resolution || resolution.status === 'not_found') {
+        throw new Error('No account found with that matric number.');
+      }
+      if (resolution.status === 'legacy_unlinked') {
+        throw new Error('This legacy account does not have a verified email yet. Use "Claim Legacy Account" or contact an administrator.');
+      }
+      email = resolution.email;
+    }
+
+    const { error } = await supabase.auth.resetPasswordForEmail(email, {
+      redirectTo: 'https://nacos-2025-2026.online/#/reset-password'
+    });
+    if (error) {
+      throw new Error(`Password reset failed: ${error.message}`);
+    }
+    return { message: 'If a matching verified account exists, a password reset link has been sent to its email address.' };
+  }
+
+  async completePasswordReset(newPassword: string): Promise<void> {
+    if (!newPassword || newPassword.length < 8) {
+      throw new Error('New password must be at least 8 characters long.');
+    }
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) {
+      throw new Error(`Unable to update password: ${error.message}`);
+    }
+  }
+
+  async claimLegacyAccount(matricNo: string, legacyPassword: string, email: string, newPassword: string): Promise<{ message: string }> {
+    const cleanMatric = matricNo.trim();
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanMatric || !legacyPassword || !cleanEmail || !newPassword) {
+      throw new Error('All fields are required to claim your legacy account.');
+    }
+    if (newPassword.length < 8) {
+      throw new Error('New password must be at least 8 characters long.');
+    }
+
+    // 1. Verify legacy credential server-side without exposing password_hash
+    const { data: verifyData, error: verifyErr } = await supabase.rpc('verify_legacy_account_claim', {
+      p_matric_no: cleanMatric,
+      p_legacy_password: legacyPassword,
+      p_email: cleanEmail
+    });
+    if (verifyErr || !verifyData?.verified) {
+      throw new Error(verifyErr?.message || 'Legacy account verification failed.');
+    }
+
+    // 2. Create Supabase Auth user with email verification
+    const { data: signUpData, error: signUpErr } = await supabase.auth.signUp({
+      email: cleanEmail,
+      password: newPassword,
+      options: {
+        emailRedirectTo: 'https://nacos-2025-2026.online/#/login',
+        data: { matric_no: cleanMatric, legacy_claim: true }
+      }
+    });
+    if (signUpErr || !signUpData.user) {
+      throw new Error(signUpErr?.message || 'Could not create Supabase Auth credentials.');
+    }
+
+    // 3. Link auth_user_id and scrub legacy password_hash on server
+    const { error: linkErr } = await supabase.rpc('complete_legacy_account_link', {
+      p_auth_user_id: signUpData.user.id,
+      p_matric_no: cleanMatric,
+      p_email: cleanEmail,
+      p_legacy_password: legacyPassword
+    });
+    if (linkErr) {
+      throw new Error(linkErr.message);
+    }
+
+    await supabase.auth.signOut();
+    return { message: 'Legacy account linked! Check your email to confirm your address before signing in.' };
+  }
+
+  async getCurrentSessionUser(): Promise<User | null> {
+    const { data: { session }, error: sessErr } = await supabase.auth.getSession();
+    if (sessErr || !session?.user) return null;
+
+    const { data: userRow, error: profileErr } = await supabase
+      .from('users')
+      .select('id, auth_user_id, full_name, matric_no, email, department, level, role, status, id_card_url, rejection_reason, created_at')
+      .eq('auth_user_id', session.user.id)
+      .maybeSingle();
+
+    if (profileErr || !userRow) return null;
+    const mapped = this.mapUser(userRow, session.user.app_metadata);
+    if (mapped.role === UserRole.STUDENT && mapped.status !== ApprovalStatus.APPROVED) {
+      return null;
+    }
+    return mapped;
+  }
+
+  async logout(): Promise<void> {
+    await supabase.auth.signOut();
   }
 
   async register(data: Omit<User, 'id' | 'role' | 'status' | 'createdAt'>): Promise<User> {
-    const { data: existingUser } = await supabase
-        .from('users').select('*').eq('matric_no', data.matricNo).single();
-    
-    const userPayload = {
-      full_name: data.fullName,
-      matric_no: data.matricNo,
-      department: data.department,
-      level: data.level,
-      password_hash: data.passwordHash,
-      id_card_url: data.idCardUrl,
-      role: UserRole.STUDENT,
-      status: ApprovalStatus.PENDING,
-      created_at: Date.now(),
-      rejection_reason: null
-    };
+    const cleanEmail = (data.email || '').trim().toLowerCase();
+    const cleanMatric = data.matricNo.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new Error('A valid email address is required for registration and password recovery.');
+    }
+    if (!data.passwordHash || data.passwordHash.length < 8) {
+      throw new Error('Password must be at least 8 characters long.');
+    }
 
-    if (existingUser) {
-        if (existingUser.status === ApprovalStatus.REJECTED) {
-            const { data: updated, error: updateError } = await supabase
-                .from('users').update(userPayload).eq('matric_no', data.matricNo).select().single();
-            if (updateError) throw new Error(updateError.message);
-            await sendEmail('admins@nacos.edu.ng', 'Re-Registration', `User ${data.fullName} re-registered`);
-            return this.mapUser(updated);
-        } else {
-            throw new Error('Matric number already registered');
+    const { data: signUpData, error: signUpErr } = await supabase.auth.signUp({
+      email: cleanEmail,
+      password: data.passwordHash,
+      options: {
+        emailRedirectTo: 'https://nacos-2025-2026.online/#/login',
+        data: {
+          full_name: data.fullName.trim(),
+          matric_no: cleanMatric
         }
+      }
+    });
+
+    if (signUpErr || !signUpData.user) {
+      throw new Error(signUpErr?.message || 'Registration failed during authentication account creation.');
     }
 
-    const { data: inserted, error } = await supabase.from('users').insert(userPayload).select().single();
-    if (error) {
-      if (error.code === '23505') throw new Error('Matric number already registered');
-      throw new Error(error.message);
+    const { data: registeredProfile, error: rpcErr } = await supabase.rpc('register_student_profile', {
+      p_auth_user_id: signUpData.user.id,
+      p_full_name: data.fullName.trim(),
+      p_matric_no: cleanMatric,
+      p_email: cleanEmail,
+      p_department: data.department,
+      p_level: data.level || 'ND I',
+      p_id_card_url: data.idCardUrl || ''
+    });
+
+    if (rpcErr || !registeredProfile) {
+      await supabase.auth.signOut();
+      throw new Error(rpcErr?.message || 'Failed to save student registration profile.');
     }
-    await sendEmail('admins@nacos.edu.ng', 'New Reg', `User ${data.fullName}`);
-    return this.mapUser(inserted);
+
+    // Do not auto-login unapproved student
+    if (signUpData.session) {
+      await supabase.auth.signOut();
+    }
+
+    return this.mapUser(registeredProfile);
   }
 
   async getPendingUsers(): Promise<User[]> {
-    const { data } = await supabase.from('users').select('*').eq('status', ApprovalStatus.PENDING);
-    return (data || []).map(this.mapUser);
+    const { data, error } = await supabase
+      .from('users')
+      .select('id, auth_user_id, full_name, matric_no, email, department, level, role, status, id_card_url, rejection_reason, created_at')
+      .eq('status', ApprovalStatus.PENDING);
+    if (error) throw new Error(error.message);
+    return (data || []).map((u: any) => this.mapUser(u));
   }
 
   async processRegistration(adminId: string, userId: string, approved: boolean, reason?: string): Promise<void> {
     const status = approved ? ApprovalStatus.APPROVED : ApprovalStatus.REJECTED;
-    await supabase.from('users').update({ status, rejection_reason: reason }).eq('id', userId);
-    
-    const { data: user } = await supabase.from('users').select('*').eq('id', userId).single();
+    const { error: updErr } = await supabase
+      .from('users')
+      .update({ status, rejection_reason: approved ? null : (reason || null) })
+      .eq('id', userId);
+    if (updErr) throw new Error(updErr.message);
+
+    const { data: user } = await supabase
+      .from('users')
+      .select('id, matric_no, email')
+      .eq('id', userId)
+      .maybeSingle();
+
     if (user) {
        await sendEmail(user.email || 'student', approved ? 'Approved' : 'Rejected', 'Status update');
-       this.logAudit(adminId, UserRole.ADMIN, approved ? 'approve_user' : 'reject_user', `User ${user.matric_no}`, userId);
+       await this.logAudit(adminId, UserRole.ADMIN, approved ? 'approve_user' : 'reject_user', `User ${user.matric_no}`, userId);
     }
   }
 
   // --- ASPIRANT METHODS (Supabase) ---
   async registerAspirant(data: Omit<Aspirant, 'id' | 'status' | 'createdAt' | 'paymentStatus'>, electionId?: string): Promise<Aspirant> {
     const targetId = electionId || DEFAULT_ELECTION_ID;
-    const { data: existing } = await supabase.from('aspirants')
-      .select('*')
-      .eq('matric_no', data.matricNo)
-      .eq('election_id', targetId)
-      .maybeSingle();
-
-    if (existing) throw new Error("You have already applied for this election.");
-
-    const payload = {
-        full_name: data.fullName,
-        matric_no: data.matricNo,
-        department: data.department,
-        level: data.level,
-        position: data.position,
-        cgpa: data.cgpa,
-        manifesto: data.manifesto,
-        passport_url: data.passportUrl,
-        result_url: data.resultUrl,
-        address: data.address,
-        phone: data.phone,
-        status: ApprovalStatus.PENDING,
-        payment_status: PaymentStatus.UNPAID,
-        election_id: targetId,
-        created_at: Date.now()
-    };
-
-    const { data: inserted, error } = await supabase.from('aspirants').insert(payload).select().single();
-    if (error) {
-        throw new Error(error.message);
+    const { data: inserted, error } = await supabase.rpc('register_aspirant_application', {
+      p_auth_user_id: null,
+      p_full_name: data.fullName,
+      p_matric_no: data.matricNo,
+      p_department: data.department,
+      p_level: data.level,
+      p_position: data.position,
+      p_cgpa: data.cgpa,
+      p_manifesto: data.manifesto,
+      p_passport_url: data.passportUrl,
+      p_result_url: data.resultUrl,
+      p_address: data.address || '',
+      p_phone: data.phone || '',
+      p_election_id: targetId
+    });
+    if (error || !inserted) {
+        throw new Error(error?.message || 'Failed to submit aspirant application.');
     }
     return this.mapAspirant(inserted);
   }
 
   async registerAspirantUser(data: {
-      fullName: string, matricNo: string, department: string, level: string, passwordHash: string, idCardUrl: string,
+      fullName: string, matricNo: string, email?: string, department: string, level: string, passwordHash: string, idCardUrl: string,
       position: string, cgpa: string, manifesto: string, passportUrl: string, resultUrl: string, address: string, phone: string
   }, electionId?: string): Promise<void> {
-      await this.register({
+      const targetId = electionId || '';
+      if (!targetId) {
+        throw new Error('Please select an active or scheduled election for your application.');
+      }
+
+      const election = await this.getElection(targetId);
+      if (!election) {
+        throw new Error('Selected election could not be found.');
+      }
+      if (election.aspirantRegistrationOpen === false || election.status === 'closed' || election.status === 'archived') {
+        throw new Error(`Aspirant registration is closed for "${election.title}".`);
+      }
+
+      const registeredUser = await this.register({
           fullName: data.fullName,
           matricNo: data.matricNo,
+          email: data.email,
           department: data.department,
           level: data.level,
           passwordHash: data.passwordHash,
           idCardUrl: data.idCardUrl
       });
-      
-      await this.registerAspirant({
-          fullName: data.fullName,
-          matricNo: data.matricNo,
-          department: data.department,
-          level: data.level,
-          position: data.position,
-          cgpa: data.cgpa,
-          manifesto: data.manifesto,
-          passportUrl: data.passportUrl,
-          resultUrl: data.resultUrl,
-          address: data.address,
-          phone: data.phone
-      }, electionId);
+
+      const { error } = await supabase.rpc('register_aspirant_application', {
+        p_auth_user_id: registeredUser.authUserId || null,
+        p_full_name: data.fullName.trim(),
+        p_matric_no: data.matricNo.trim(),
+        p_department: data.department,
+        p_level: data.level,
+        p_position: data.position,
+        p_cgpa: data.cgpa,
+        p_manifesto: data.manifesto,
+        p_passport_url: data.passportUrl,
+        p_result_url: data.resultUrl,
+        p_address: data.address,
+        p_phone: data.phone,
+        p_election_id: targetId
+      });
+      if (error) {
+        throw new Error(error.message);
+      }
   }
 
   async getAspirants(electionId?: string): Promise<Aspirant[]> {
       const t0 = performance.now();
       const targetId = electionId || DEFAULT_ELECTION_ID;
-      const { data, error } = await supabase.from('aspirants').select('*');
+      const { data, error } = await supabase
+        .from('aspirants')
+        .select('*')
+        .eq('election_id', targetId);
       if (error) {
         logPerfMetrics('getAspirants', performance.now() - t0, []);
-        return [];
+        throw new Error(`Failed to load aspirants: ${error.message}`);
       }
-      const filtered = (data || []).filter((a: any) => 
-        targetId === DEFAULT_ELECTION_ID 
-          ? (!a.election_id || a.election_id === DEFAULT_ELECTION_ID) 
-          : a.election_id === targetId
-      );
-      const mapped = filtered.map(this.mapAspirant);
+      const mapped = (data || []).map((a: any) => this.mapAspirant(a));
       logPerfMetrics('getAspirants', performance.now() - t0, mapped);
       return mapped;
   }
@@ -1749,18 +2001,12 @@ export class SupabaseDB implements IDatabaseService {
   async getMyAspirantProfile(matricNo: string, electionId?: string): Promise<Aspirant | null> {
       const t0 = performance.now();
       const targetId = electionId || DEFAULT_ELECTION_ID;
-      let query = supabase
+      const { data, error } = await supabase
         .from('aspirants')
         .select('*')
-        .ilike('matric_no', matricNo);
-
-      if (targetId === DEFAULT_ELECTION_ID) {
-        query = query.or(`election_id.eq.${DEFAULT_ELECTION_ID},election_id.is.null`);
-      } else {
-        query = query.eq('election_id', targetId);
-      }
-
-      const { data, error } = await query.maybeSingle();
+        .ilike('matric_no', matricNo)
+        .eq('election_id', targetId)
+        .maybeSingle();
 
       if (error || !data) {
         logPerfMetrics('getMyAspirantProfile', performance.now() - t0, null);
@@ -1781,8 +2027,14 @@ export class SupabaseDB implements IDatabaseService {
   }
 
   async verifyPayment(adminId: string, aspirantId: string): Promise<void> {
-      await supabase.from('aspirants').update({ payment_status: PaymentStatus.PAID }).eq('id', aspirantId);
-      this.logAudit(adminId, UserRole.ADMIN, 'payment_verified', 'Verified aspirant payment', aspirantId);
+      const { data, error } = await supabase
+        .from('aspirants')
+        .update({ payment_status: PaymentStatus.PAID })
+        .eq('id', aspirantId)
+        .select('id, election_id')
+        .single();
+      if (error) throw new Error(error.message);
+      await this.logAudit(adminId, UserRole.ADMIN, 'payment_verified', 'Verified aspirant payment', aspirantId, data?.election_id);
   }
 
   async processAspirant(adminId: string, aspirantId: string, approved: boolean): Promise<void> {
@@ -1835,7 +2087,14 @@ export class SupabaseDB implements IDatabaseService {
             .update({ status: ApprovalStatus.APPROVED })
             .eq('matric_no', aspirant.matric_no);
       }
-      this.logAudit(adminId, UserRole.ADMIN, approved ? 'approve_aspirant' : 'reject_aspirant', `Processed aspirant ${aspirant?.full_name}`, aspirantId);
+      await this.logAudit(
+        adminId,
+        UserRole.ADMIN,
+        approved ? 'approve_aspirant' : 'reject_aspirant',
+        `Processed aspirant ${aspirant?.full_name}`,
+        aspirantId,
+        aspirant?.election_id || DEFAULT_ELECTION_ID
+      );
   }
 
   private mapAspirant(a: any): Aspirant {
@@ -1866,18 +2125,14 @@ export class SupabaseDB implements IDatabaseService {
     const targetId = electionId || DEFAULT_ELECTION_ID;
     const { data, error } = await supabase
       .from('candidates')
-      .select('id, name, matric_no, department, position, manifesto, photo_url, level, cgpa, election_id');
+      .select('id, name, matric_no, department, position, manifesto, photo_url, level, cgpa, election_id')
+      .eq('election_id', targetId);
     
     if (error) {
       logPerfMetrics('getCandidates', performance.now() - t0, []);
-      return [];
+      throw new Error(`Failed to load candidates: ${error.message}`);
     }
-    const filtered = (data || []).filter((c: any) => 
-      targetId === DEFAULT_ELECTION_ID 
-        ? (!c.election_id || c.election_id === DEFAULT_ELECTION_ID) 
-        : c.election_id === targetId
-    );
-    const mapped = filtered.map((c: any) => ({
+    const mapped = (data || []).map((c: any) => ({
       id: c.id,
       name: c.name,
       matricNo: c.matric_no,
@@ -1898,19 +2153,15 @@ export class SupabaseDB implements IDatabaseService {
     const targetId = electionId || DEFAULT_ELECTION_ID;
     const { data, error } = await supabase
       .from('candidates')
-      .select('id, name, matric_no, department, position, manifesto, photo_url, level, election_id');
+      .select('id, name, matric_no, department, position, manifesto, photo_url, level, election_id')
+      .eq('election_id', targetId);
     
     if (error) {
       console.error("Supabase getVotingCandidates error:", error);
       logPerfMetrics('getVotingCandidates', performance.now() - t0, []);
-      return [];
+      throw new Error(`Failed to load ballot candidates: ${error.message}`);
     }
-    const filtered = (data || []).filter((c: any) => 
-      targetId === DEFAULT_ELECTION_ID 
-        ? (!c.election_id || c.election_id === DEFAULT_ELECTION_ID) 
-        : c.election_id === targetId
-    );
-    const mapped = filtered.map((c: any) => ({
+    const mapped = (data || []).map((c: any) => ({
       id: c.id,
       name: c.name,
       matricNo: c.matric_no,
@@ -1952,7 +2203,7 @@ export class SupabaseDB implements IDatabaseService {
 
     const { data, error } = await supabase.from('candidates').insert(dbCand).select().single();
     if (error) throw new Error(error.message);
-    this.logAudit(adminId, UserRole.ADMIN, 'add_candidate', `Added ${candidate.name}`, data.id, targetId);
+    await this.logAudit(adminId, UserRole.ADMIN, 'add_candidate', `Added ${candidate.name}`, data.id, targetId);
     return { ...candidate, id: data.id, electionId: targetId };
   }
 
@@ -1968,94 +2219,54 @@ export class SupabaseDB implements IDatabaseService {
        election_id: targetId
     }).eq('id', candidate.id);
     if (error) throw new Error(error.message);
+    await this.logAudit(adminId, UserRole.ADMIN, 'update_candidate', `Updated ${candidate.name}`, candidate.id, targetId);
     return candidate;
   }
 
   async removeCandidate(adminId: string, candidateId: string, electionId?: string): Promise<void> {
-    await supabase.from('candidates').delete().eq('id', candidateId);
+    const targetId = electionId || DEFAULT_ELECTION_ID;
+    const { error } = await supabase
+      .from('candidates')
+      .delete()
+      .eq('id', candidateId)
+      .eq('election_id', targetId);
+    if (error) throw new Error(error.message);
+    await this.logAudit(adminId, UserRole.ADMIN, 'remove_candidate', `Removed candidate ${candidateId}`, candidateId, targetId);
   }
 
   async castVote(studentId: string, candidateId: string, position: string, electionId?: string): Promise<Vote> {
     const targetId = electionId || DEFAULT_ELECTION_ID;
 
-    // 1. Try atomic PostgreSQL RPC cast_vote_atomic if provisioned
-    try {
-      const { data: rpcVote, error: rpcErr } = await supabase.rpc('cast_vote_atomic', {
-        p_student_id: studentId,
-        p_candidate_id: candidateId,
-        p_position: position,
-        p_election_id: targetId
-      });
+    // Strictly use atomic server-side PostgreSQL RPC; fail closed if unavailable or rejected.
+    const { data: rpcVote, error: rpcErr } = await supabase.rpc('cast_vote_atomic', {
+      p_candidate_id: candidateId,
+      p_position: position,
+      p_election_id: targetId
+    });
 
-      if (!rpcErr && rpcVote) {
-        return {
-          id: rpcVote.id,
-          studentId: rpcVote.student_id,
-          candidateId: rpcVote.candidate_id,
-          position: rpcVote.position,
-          electionId: rpcVote.election_id || targetId,
-          timestamp: Number(rpcVote.timestamp)
-        };
-      }
-      if (rpcErr && !rpcErr.message?.includes('function') && !rpcErr.message?.includes('does not exist')) {
-        throw new Error(rpcErr.message);
-      }
-    } catch (e: any) {
-      if (e.message && !e.message.includes('function') && !e.message.includes('does not exist')) {
-        throw e;
-      }
+    if (rpcErr || !rpcVote) {
+      throw new Error(rpcErr?.message || 'Vote submission rejected by server integrity check.');
     }
 
-    // 2. Client-side fallback if RPC is not yet executed in database
-    const settings = await this.getElectionSettings(targetId);
-    if (!settings.isVotingEnabled) throw new Error('Voting is closed');
-
-    // Database check for duplicate vote within this election
-    let existingQuery = supabase.from('votes')
-      .select('id')
-      .eq('student_id', studentId)
-      .eq('position', position);
-
-    if (targetId === DEFAULT_ELECTION_ID) {
-      existingQuery = existingQuery.or(`election_id.eq.${DEFAULT_ELECTION_ID},election_id.is.null`);
-    } else {
-      existingQuery = existingQuery.eq('election_id', targetId);
-    }
-
-    const { data: existing } = await existingQuery.maybeSingle();
-
-    if (existing) throw new Error('Already voted for this position in this election');
-
-    const voteData = {
-      student_id: studentId,
-      candidate_id: candidateId,
-      position: position,
-      election_id: targetId,
-      timestamp: Date.now()
-    };
-
-    const { data, error } = await supabase.from('votes').insert(voteData).select().single();
-    if (error) throw new Error(error.message);
     return {
-      id: data.id,
-      studentId: data.student_id,
-      candidateId: data.candidate_id,
-      position: data.position,
-      electionId: data.election_id || targetId,
-      timestamp: Number(data.timestamp)
+      id: rpcVote.id,
+      studentId: rpcVote.student_id,
+      candidateId: rpcVote.candidate_id,
+      position: rpcVote.position,
+      electionId: rpcVote.election_id || targetId,
+      timestamp: Number(rpcVote.timestamp)
     };
   }
 
   async getMyVotes(studentId: string, electionId?: string): Promise<Vote[]> {
     const t0 = performance.now();
     const targetId = electionId || DEFAULT_ELECTION_ID;
-    let query = supabase.from('votes').select('*').eq('student_id', studentId);
-    if (targetId === DEFAULT_ELECTION_ID) {
-      query = query.or(`election_id.eq.${DEFAULT_ELECTION_ID},election_id.is.null`);
-    } else {
-      query = query.eq('election_id', targetId);
-    }
-    const { data, error } = await query;
+    const { data, error } = await supabase
+      .from('votes')
+      .select('id, student_id, candidate_id, position, election_id, timestamp')
+      .eq('student_id', studentId)
+      .eq('election_id', targetId);
+
     if (error) {
       logPerfMetrics('getMyVotes', performance.now() - t0, []);
       return [];
@@ -2075,39 +2286,31 @@ export class SupabaseDB implements IDatabaseService {
   async getResults(electionId?: string): Promise<{candidateId: string, count: number}[]> {
     const t0 = performance.now();
     const targetId = electionId || DEFAULT_ELECTION_ID;
-    
-    // Fetch candidates for this election
-    const candidates = await this.getCandidates(targetId);
-    
-    const counts = await Promise.all((candidates || []).map(async (c) => {
-      let query = supabase.from('votes').select('id', { count: 'exact', head: true }).eq('candidate_id', c.id);
-      if (targetId === DEFAULT_ELECTION_ID) {
-        query = query.or(`election_id.eq.${DEFAULT_ELECTION_ID},election_id.is.null`);
-      } else {
-        query = query.eq('election_id', targetId);
-      }
-      const { count } = await query;
-      return { candidateId: c.id, count: count || 0 };
-    }));
-    logPerfMetrics('getResults', performance.now() - t0, counts);
-    return counts;
+
+    const { data: rpcCounts, error: rpcErr } = await supabase.rpc('get_election_results', {
+      p_election_id: targetId
+    });
+
+    if (!rpcErr && Array.isArray(rpcCounts)) {
+      const mapped = rpcCounts.map((r: any) => ({
+        candidateId: r.candidate_id,
+        count: Number(r.vote_count) || 0
+      }));
+      logPerfMetrics('getResults (rpc)', performance.now() - t0, mapped);
+      return mapped;
+    }
+
+    throw new Error(rpcErr?.message || 'Failed to retrieve election results.');
   }
 
   async getCandidateVoteCount(candidateId: string, electionId?: string): Promise<number> {
       const t0 = performance.now();
       const targetId = electionId || DEFAULT_ELECTION_ID;
-      let query = supabase.from('votes').select('id', { count: 'exact', head: true }).eq('candidate_id', candidateId);
-      if (targetId === DEFAULT_ELECTION_ID) {
-        query = query.or(`election_id.eq.${DEFAULT_ELECTION_ID},election_id.is.null`);
-      } else {
-        query = query.eq('election_id', targetId);
-      }
-      const { count, error } = await query;
-      if (error) {
-          console.error("Supabase getCandidateVoteCount error:", error);
-      }
+      const results = await this.getResults(targetId);
+      const match = results.find(r => r.candidateId === candidateId);
+      const count = match ? match.count : 0;
       logPerfMetrics('getCandidateVoteCount', performance.now() - t0, count);
-      return count || 0;
+      return count;
   }
 
   async getAuditLogs(adminId: string, electionId?: string): Promise<AuditLog[]> {
@@ -2115,7 +2318,10 @@ export class SupabaseDB implements IDatabaseService {
     if (electionId) {
       query = query.eq('election_id', electionId);
     }
-    const { data } = await query;
+    const { data, error } = await query;
+    if (error) {
+      throw new Error(`Failed to fetch audit logs: ${error.message}`);
+    }
     return (data || []).map((l: any) => ({
       id: l.id,
       actorId: l.actor_id,
@@ -2128,10 +2334,24 @@ export class SupabaseDB implements IDatabaseService {
   }
 
   async getDepartmentStats(electionId?: string): Promise<{name: string, count: number}[]> {
-     const { data } = await supabase.from('users').select('department');
+     const targetId = electionId || DEFAULT_ELECTION_ID;
+     const election = await this.getElection(targetId);
+     const { data, error } = await supabase
+       .from('users')
+       .select('department, level, role, status')
+       .eq('role', 'student')
+       .eq('status', 'approved');
+     if (error) throw new Error(error.message);
+
      const counts: Record<string, number> = {};
      (data || []).forEach((u: any) => {
-         counts[u.department] = (counts[u.department] || 0) + 1;
+       if (election?.eligibleLevels && !election.eligibleLevels.includes('All') && (!u.level || !election.eligibleLevels.includes(u.level))) {
+         return;
+       }
+       if (election?.eligibleDepartments && !election.eligibleDepartments.includes('All') && (!u.department || !election.eligibleDepartments.includes(u.department))) {
+         return;
+       }
+       counts[u.department] = (counts[u.department] || 0) + 1;
      });
      return Object.entries(counts).map(([name, count]) => ({ name, count }));
   }
@@ -2141,52 +2361,33 @@ export class SupabaseDB implements IDatabaseService {
       byDepartment: {name: string, count: number}[]
   }> {
       const targetId = electionId || DEFAULT_ELECTION_ID;
-      const { data: users } = await supabase.from('users').select('id, level, department');
-      
-      let allStudentIds: string[] = [];
-      let page = 0;
-      const limit = 1000;
-      while (true) {
-        let pageQuery = supabase.from('votes').select('student_id');
-        if (targetId === DEFAULT_ELECTION_ID) {
-          pageQuery = pageQuery.or(`election_id.eq.${DEFAULT_ELECTION_ID},election_id.is.null`);
-        } else {
-          pageQuery = pageQuery.eq('election_id', targetId);
-        }
-        const { data, error } = await pageQuery.range(page * limit, (page + 1) * limit - 1);
-        if (error || !data) break;
-        allStudentIds = allStudentIds.concat(data.map((v: any) => v.student_id));
-        if (data.length < limit) break;
-        page++;
-      }
-      
-      const votingStudentIds = new Set(allStudentIds);
-      const levelCounts: Record<string, number> = {};
-      const deptCounts: Record<string, number> = {};
-      (users || []).forEach((u: any) => {
-          if (votingStudentIds.has(u.id)) {
-              const level = u.level || 'Unknown';
-              levelCounts[level] = (levelCounts[level] || 0) + 1;
-              deptCounts[u.department] = (deptCounts[u.department] || 0) + 1;
-          }
+      const { data, error } = await supabase.rpc('get_election_voter_breakdown', {
+        p_election_id: targetId
       });
-      return {
-          byLevel: Object.entries(levelCounts).map(([name, count]) => ({name, count})),
-          byDepartment: Object.entries(deptCounts).map(([name, count]) => ({name, count}))
-      };
+      if (!error && data) {
+        return {
+          byLevel: Array.isArray(data.by_level) ? data.by_level : [],
+          byDepartment: Array.isArray(data.by_department) ? data.by_department : []
+        };
+      }
+      throw new Error(error?.message || 'Failed to compute election voter breakdown.');
   }
 
-  private mapUser(u: any): User {
+  private mapUser(u: any, appMetadata?: Record<string, any>): User {
+    const resolvedRole = appMetadata?.role === 'admin' ? UserRole.ADMIN : (u.role as UserRole);
     return {
       id: u.id,
+      authUserId: u.auth_user_id,
       fullName: u.full_name,
       matricNo: u.matric_no,
+      email: u.email,
       department: u.department,
       level: u.level,
-      role: u.role as UserRole,
+      role: resolvedRole,
       status: u.status as ApprovalStatus,
-      passwordHash: u.password_hash,
+      passwordHash: '',
       idCardUrl: u.id_card_url,
+      rejectionReason: u.rejection_reason,
       createdAt: Number(u.created_at)
     };
   }
@@ -2199,7 +2400,7 @@ export class SupabaseDB implements IDatabaseService {
         action_type: type,
         details: details,
         target_id: targetId,
-        election_id: electionId || DEFAULT_ELECTION_ID,
+        election_id: electionId || null,
         timestamp: Date.now()
       });
     } catch (e) {

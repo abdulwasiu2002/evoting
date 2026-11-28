@@ -18,6 +18,20 @@ export default defineConfig(({ mode }) => {
         alias: {
           '@': path.resolve(__dirname, '.'),
         }
+      },
+      build: {
+        chunkSizeWarningLimit: 700,
+        rollupOptions: {
+          output: {
+            manualChunks: {
+              'react-vendor': ['react', 'react-dom', 'react-router-dom'],
+              'charts-vendor': ['recharts'],
+              'pdf-vendor': ['jspdf', 'jspdf-autotable'],
+              'supabase-vendor': ['@supabase/supabase-js'],
+              'ui-vendor': ['lucide-react', 'framer-motion', 'react-datepicker', 'date-fns']
+            }
+          }
+        }
       }
     };
 });

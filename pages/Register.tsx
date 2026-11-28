@@ -8,6 +8,7 @@ export const Register: React.FC = () => {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
   const [departments, setDepartments] = useState<string[]>([]);
   
@@ -17,6 +18,7 @@ export const Register: React.FC = () => {
   const [formData, setFormData] = useState({
     fullName: '',
     matricNo: '',
+    email: '',
     department: '',
     level: 'ND I',
     password: '',
@@ -119,7 +121,16 @@ export const Register: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setSuccessMessage(null);
 
+    if (!formData.email.trim() || !formData.email.includes('@')) {
+      setError('Please enter a valid email address for account verification and password recovery.');
+      return;
+    }
+    if (formData.password.length < 8) {
+      setError('Password must be at least 8 characters long.');
+      return;
+    }
     if (formData.password !== formData.confirmPassword) {
       setError("Passwords do not match");
       return;
@@ -134,13 +145,13 @@ export const Register: React.FC = () => {
       await db.register({
         fullName: formData.fullName,
         matricNo: formData.matricNo,
+        email: formData.email.trim().toLowerCase(),
         department: formData.department,
         level: formData.level,
         passwordHash: formData.password,
         idCardUrl: preview 
       });
-      alert('Registration submitted! Please wait for admin approval.');
-      navigate('/login');
+      setSuccessMessage('Registration submitted! Please check your email to confirm your address and wait for admin approval before logging in.');
     } catch (err: any) {
       console.error(err);
       if (err.message && (err.message.includes('quota') || err.name === 'QuotaExceededError')) {
@@ -178,6 +189,15 @@ export const Register: React.FC = () => {
         ) : error && (
             <div className="bg-red-50 text-red-700 p-3 rounded-lg mb-4 text-xs sm:text-sm break-words">{error}</div>
         )}
+
+        {successMessage && (
+          <div className="bg-emerald-50 text-emerald-800 p-4 rounded-lg mb-4 text-xs sm:text-sm border border-emerald-200 space-y-2">
+            <p className="font-semibold">{successMessage}</p>
+            <Button type="button" size="sm" onClick={() => navigate('/login')}>
+              Proceed to Login
+            </Button>
+          </div>
+        )}
         
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
@@ -190,15 +210,28 @@ export const Register: React.FC = () => {
               onChange={(e) => setFormData({...formData, fullName: e.target.value})}
             />
           </div>
-          <div>
-            <label className="block text-xs sm:text-sm font-medium text-gray-700">Matriculation Number</label>
-            <input 
-              required
-              type="text"
-              className="mt-1 block w-full border border-gray-300 rounded-lg shadow-sm py-2 px-3 text-sm focus:outline-none focus:ring-emerald-500 focus:border-emerald-500"
-              value={formData.matricNo}
-              onChange={(e) => setFormData({...formData, matricNo: e.target.value})}
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+            <div>
+              <label className="block text-xs sm:text-sm font-medium text-gray-700">Matriculation Number</label>
+              <input 
+                required
+                type="text"
+                className="mt-1 block w-full border border-gray-300 rounded-lg shadow-sm py-2 px-3 text-sm focus:outline-none focus:ring-emerald-500 focus:border-emerald-500"
+                value={formData.matricNo}
+                onChange={(e) => setFormData({...formData, matricNo: e.target.value})}
+              />
+            </div>
+            <div>
+              <label className="block text-xs sm:text-sm font-medium text-gray-700">Email Address</label>
+              <input 
+                required
+                type="email"
+                placeholder="student@example.com"
+                className="mt-1 block w-full border border-gray-300 rounded-lg shadow-sm py-2 px-3 text-sm focus:outline-none focus:ring-emerald-500 focus:border-emerald-500"
+                value={formData.email}
+                onChange={(e) => setFormData({...formData, email: e.target.value})}
+              />
+            </div>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
               <div>

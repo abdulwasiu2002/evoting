@@ -3,16 +3,17 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button } from '../components/Button';
 import { db } from '../services/mockDb';
-import { Position, Election, DEFAULT_ELECTION, DEFAULT_ELECTION_ID } from '../types';
+import { Position, Election } from '../types';
 
 export const RegisterAspirant: React.FC = () => {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
   
   // Lists
   const [elections, setElections] = useState<Election[]>([]);
-  const [selectedElectionId, setSelectedElectionId] = useState<string>(DEFAULT_ELECTION_ID);
+  const [selectedElectionId, setSelectedElectionId] = useState<string>('');
   const [positions, setPositions] = useState<Position[]>([]);
   const [departments, setDepartments] = useState<string[]>([]);
   const LEVELS = ['ND I', 'ND II', 'HND I', 'HND II'];
@@ -28,6 +29,7 @@ export const RegisterAspirant: React.FC = () => {
   const [formData, setFormData] = useState({
     fullName: '',
     matricNo: '',
+    email: '',
     department: '',
     level: 'ND I',
     password: '',
@@ -47,16 +49,28 @@ export const RegisterAspirant: React.FC = () => {
         setDepartments(d);
         if (d.length > 0) setFormData(prev => ({ ...prev, department: d[0] }));
 
-        const active = elList.find(e => e.status === 'live' && e.aspirantRegistrationOpen !== false) ||
-                       elList.find(e => e.status === 'scheduled') ||
-                       elList[0] || DEFAULT_ELECTION;
-        setSelectedElectionId(active.id);
+        const openElections = elList.filter(
+          (e) => e.aspirantRegistrationOpen !== false && e.status !== 'closed' && e.status !== 'archived'
+        );
+        const active =
+          openElections.find((e) => e.status === 'live') ||
+          openElections.find((e) => e.status === 'scheduled') ||
+          openElections[0] ||
+          elList[0] ||
+          null;
 
-        const p = await db.getPositions(active.id);
-        setPositions(p);
-        if (p.length > 0) setFormData(prev => ({ ...prev, position: p[0].name }));
-      } catch (e) {
+        if (active) {
+          setSelectedElectionId(active.id);
+          const p = await db.getPositions(active.id);
+          setPositions(p);
+          if (p.length > 0) setFormData(prev => ({ ...prev, position: p[0].name }));
+        } else {
+          setSelectedElectionId('');
+          setPositions([]);
+        }
+      } catch (e: any) {
         console.error(e);
+        setError(e?.message || 'Failed to load elections.');
       }
     };
     fetchData();
@@ -64,6 +78,11 @@ export const RegisterAspirant: React.FC = () => {
 
   const handleElectionChange = async (electionId: string) => {
     setSelectedElectionId(electionId);
+    setFormData(prev => ({ ...prev, position: '' }));
+    if (!electionId) {
+      setPositions([]);
+      return;
+    }
     try {
       const p = await db.getPositions(electionId);
       setPositions(p);
@@ -128,10 +147,30 @@ export const RegisterAspirant: React.FC = () => {
       }
   };
 
+  const selectedElection = elections.find((e) => e.id === selectedElectionId) || null;
+  const registrationClosed =
+    !selectedElection ||
+    selectedElection.aspirantRegistrationOpen === false ||
+    selectedElection.status === 'closed' ||
+    selectedElection.status === 'archived';
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setSuccessMsg(null);
 
+    if (registrationClosed) {
+      setError('Aspirant nominations are currently closed for the selected election.');
+      return;
+    }
+    if (!formData.email.trim() || !formData.email.includes('@')) {
+      setError('A valid email address is required.');
+      return;
+    }
+    if (formData.password.length < 8) {
+      setError('Password must be at least 8 characters long.');
+      return;
+    }
     if (formData.password !== formData.confirmPassword) {
         setError("Passwords do not match");
         return;
@@ -140,21 +179,22 @@ export const RegisterAspirant: React.FC = () => {
         setError("Both Passport and Result document are required.");
         return;
     }
+    if (!formData.position) {
+        setError("Please select a position to contest.");
+        return;
+    }
     
     setLoading(true);
     
     try {
-        // Use the new combined registration method
         await db.registerAspirantUser({
-            // User Account Data
             fullName: formData.fullName,
             matricNo: formData.matricNo,
+            email: formData.email.trim().toLowerCase(),
             department: formData.department,
             level: formData.level,
             passwordHash: formData.password,
-            idCardUrl: passportPreview, // Use passport as ID card for login profile too
-            
-            // Aspirant Data
+            idCardUrl: passportPreview,
             position: formData.position,
             cgpa: formData.cgpa,
             manifesto: formData.manifesto,
@@ -164,8 +204,7 @@ export const RegisterAspirant: React.FC = () => {
             phone: formData.phone
         }, selectedElectionId);
 
-        alert("Application submitted successfully! Please log in to your dashboard to complete the payment for your nomination form.");
-        navigate('/');
+        setSuccessMsg("Application submitted! Please confirm your email (if required) and log in to your dashboard after admin approval to upload your nomination form receipt.");
     } catch (err: any) {
         setError(err.message || "Submission failed");
     } finally {
@@ -190,6 +229,14 @@ export const RegisterAspirant: React.FC = () => {
                 </div>
 
                 {error && <div className="bg-red-50 text-red-700 p-3 rounded-lg mb-4 text-xs sm:text-sm break-words">{error}</div>}
+                {successMsg && (
+                  <div className="bg-emerald-50 text-emerald-800 p-4 rounded-lg mb-4 text-xs sm:text-sm border border-emerald-200 space-y-2">
+                    <p className="font-semibold">{successMsg}</p>
+                    <Button type="button" size="sm" onClick={() => navigate('/login')}>
+                      Go to Login
+                    </Button>
+                  </div>
+                )}
 
                 <form onSubmit={handleSubmit} className="space-y-6">
                     
@@ -198,20 +245,32 @@ export const RegisterAspirant: React.FC = () => {
                         <label className="block text-xs font-bold text-purple-900 uppercase tracking-wide mb-1">
                             Select Election / Tenure Cohort
                         </label>
-                        <select
-                            value={selectedElectionId}
-                            onChange={(e) => handleElectionChange(e.target.value)}
-                            className="w-full bg-white border border-purple-300 rounded-lg px-3 py-2 text-xs font-semibold text-purple-950 focus:ring-2 focus:ring-purple-500 outline-none"
-                        >
-                            {elections.map((el) => (
-                                <option key={el.id} value={el.id}>
-                                    {el.title} ({el.session}) - [{el.status.toUpperCase()}]
-                                </option>
-                            ))}
-                        </select>
-                        <p className="text-[11px] text-purple-700 mt-1">
-                            Your candidacy application and nomination form will be scoped to this election.
-                        </p>
+                        {elections.length === 0 ? (
+                          <p className="text-xs text-rose-700 font-semibold py-2">
+                            No elections are currently available for aspirant nominations.
+                          </p>
+                        ) : (
+                          <select
+                              value={selectedElectionId}
+                              onChange={(e) => handleElectionChange(e.target.value)}
+                              className="w-full bg-white border border-purple-300 rounded-lg px-3 py-2 text-xs font-semibold text-purple-950 focus:ring-2 focus:ring-purple-500 outline-none"
+                          >
+                              {elections.map((el) => (
+                                  <option key={el.id} value={el.id}>
+                                      {el.title} ({el.academicSession || el.session}) - [{el.status.toUpperCase()}]
+                                  </option>
+                              ))}
+                          </select>
+                        )}
+                        {selectedElection && registrationClosed ? (
+                          <p className="text-[11px] text-rose-700 font-semibold mt-1">
+                            Aspirant registration is closed for this election ({selectedElection.status.toUpperCase()}).
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-purple-700 mt-1">
+                              Your candidacy application and nomination form will be scoped to this election.
+                          </p>
+                        )}
                     </div>
 
                     {/* Section 1: Account Details */}
@@ -228,17 +287,23 @@ export const RegisterAspirant: React.FC = () => {
                                     <input required type="text" className="mt-1 block w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" value={formData.matricNo} onChange={e => setFormData({...formData, matricNo: e.target.value})} />
                                 </div>
                                 <div>
+                                    <label className="block text-xs sm:text-sm font-medium text-gray-700">Email Address</label>
+                                    <input required type="email" placeholder="student@example.com" className="mt-1 block w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" value={formData.email} onChange={e => setFormData({...formData, email: e.target.value})} />
+                                </div>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+                                <div>
                                     <label className="block text-xs sm:text-sm font-medium text-gray-700">Level</label>
                                     <select className="mt-1 block w-full border border-gray-300 rounded-lg px-3 py-2 bg-white text-sm" value={formData.level} onChange={e => setFormData({...formData, level: e.target.value})}>
                                         {LEVELS.map(l => <option key={l} value={l}>{l}</option>)}
                                     </select>
                                 </div>
-                            </div>
-                            <div>
-                                <label className="block text-xs sm:text-sm font-medium text-gray-700">Department</label>
-                                <select className="mt-1 block w-full border border-gray-300 rounded-lg px-3 py-2 bg-white text-sm" value={formData.department} onChange={e => setFormData({...formData, department: e.target.value})}>
-                                    {departments.map(d => <option key={d} value={d}>{d}</option>)}
-                                </select>
+                                <div>
+                                    <label className="block text-xs sm:text-sm font-medium text-gray-700">Department</label>
+                                    <select className="mt-1 block w-full border border-gray-300 rounded-lg px-3 py-2 bg-white text-sm" value={formData.department} onChange={e => setFormData({...formData, department: e.target.value})}>
+                                        {departments.map(d => <option key={d} value={d}>{d}</option>)}
+                                    </select>
+                                </div>
                             </div>
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                                 <div>

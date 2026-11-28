@@ -1,6 +1,6 @@
 
 import React, { useEffect, useState, useRef } from 'react';
-import { User, Candidate, Position, Vote, ElectionSettings, Aspirant, PaymentStatus, Election, DEFAULT_ELECTION, DEFAULT_ELECTION_ID } from '../types';
+import { User, Candidate, Position, Vote, ElectionSettings, Aspirant, PaymentStatus, Election } from '../types';
 import { db } from '../services/mockDb';
 import { analyzeManifesto } from '../services/geminiService';
 import { Button } from '../components/Button';
@@ -89,7 +89,7 @@ const loadImage = (url: string): Promise<string | null> => {
 
 export const StudentDashboard: React.FC<Props> = ({ user }) => {
   const [elections, setElections] = useState<Election[]>([]);
-  const [selectedElectionId, setSelectedElectionId] = useState<string>(DEFAULT_ELECTION_ID);
+  const [selectedElectionId, setSelectedElectionId] = useState<string>('');
   const [activeElection, setActiveElection] = useState<Election | null>(null);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [positions, setPositions] = useState<Position[]>([]);
@@ -110,23 +110,40 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
   const [showSuccessModal, setShowSuccessModal] = useState(false);
   const [lastVoteReceipts, setLastVoteReceipts] = useState<string[]>([]);
   const [receiptBase64, setReceiptBase64] = useState<string | null>(null);
-  const lastFetchedUserKeyRef = useRef<string | null>(null);
 
-  // Load elections on mount
+  // Load elections on mount (never fabricate a default live election)
   useEffect(() => {
     let isMounted = true;
-    db.getElections().then(all => {
-      if (!isMounted) return;
-      setElections(all);
-      const live = all.find(e => e.status === 'live');
-      const target = live || all.find(e => e.status === 'scheduled') || all[0] || DEFAULT_ELECTION;
-      setSelectedElectionId(target.id);
-      setActiveElection(target);
-    }).catch(e => {
-      console.warn("Could not load elections:", e);
-      setActiveElection(DEFAULT_ELECTION);
-    });
-    return () => { isMounted = false; };
+    db.getElections()
+      .then((all) => {
+        if (!isMounted) return;
+        setElections(all);
+        const target =
+          all.find((e) => e.status === 'live') ||
+          all.find((e) => e.status === 'scheduled') ||
+          all[0] ||
+          null;
+        if (target) {
+          setSelectedElectionId(target.id);
+          setActiveElection(target);
+        } else {
+          setSelectedElectionId('');
+          setActiveElection(null);
+          setCandidatesLoading(false);
+          setLoading(false);
+        }
+      })
+      .catch((e) => {
+        console.warn('Could not load elections:', e);
+        if (isMounted) {
+          setCandidateError('Unable to load elections from the database.');
+          setCandidatesLoading(false);
+          setLoading(false);
+        }
+      });
+    return () => {
+      isMounted = false;
+    };
   }, []);
 
   // Fetch election-scoped candidate ballot, settings, and student votes
@@ -134,11 +151,18 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
     if (!selectedElectionId) return;
     let isMounted = true;
     setCandidatesLoading(true);
+    setCandidateError(null);
+    setSelectedCandidates({});
+    setMyVotes([]);
+    setMyAspirantProfile(null);
+    setResults([]);
 
-    const targetElection = elections.find(e => e.id === selectedElectionId) || activeElection || DEFAULT_ELECTION;
+    const targetElection = elections.find((e) => e.id === selectedElectionId) || null;
     setActiveElection(targetElection);
 
-    const candidateFetch = db.getVotingCandidates ? db.getVotingCandidates(selectedElectionId) : db.getCandidates(selectedElectionId);
+    const candidateFetch = db.getVotingCandidates
+      ? db.getVotingCandidates(selectedElectionId)
+      : db.getCandidates(selectedElectionId);
     candidateFetch
       .then((cands) => {
         if (!isMounted) return;
@@ -147,103 +171,153 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
         setLoading(false);
 
         const normalizedUserMat = user.matricNo?.toLowerCase().trim();
-        const isCand = (cands as Candidate[]).some(c => c.matricNo?.toLowerCase().trim() === normalizedUserMat);
+        const isCand = (cands as Candidate[]).some(
+          (c) => c.matricNo?.toLowerCase().trim() === normalizedUserMat
+        );
         if (isCand) {
           db.getResults(selectedElectionId)
-            .then((r) => { if (isMounted) setResults(r); })
-            .catch((e) => console.error("Error loading candidate results:", e));
+            .then((r) => {
+              if (isMounted) setResults(r);
+            })
+            .catch((e) => console.error('Error loading candidate results:', e));
         }
       })
       .catch((err) => {
-        console.error("Candidates load error:", err);
+        console.error('Candidates load error:', err);
         if (isMounted) {
-          setCandidateError("Failed to load candidate ballot for this election.");
+          setCandidateError(err?.message || 'Failed to load candidate ballot for this election.');
           setCandidatesLoading(false);
           setLoading(false);
         }
       });
 
     db.getPositions(selectedElectionId)
-      .then((p) => { if (isMounted) setPositions(p); })
-      .catch((e) => console.error("Positions background load error:", e));
+      .then((p) => {
+        if (isMounted) setPositions(p);
+      })
+      .catch((e) => console.error('Positions background load error:', e));
 
     db.getElectionSettings(selectedElectionId)
-      .then((s) => { if (isMounted) setSettings(s); })
-      .catch((e) => console.error("Election settings background load error:", e));
+      .then((s) => {
+        if (isMounted) setSettings(s);
+      })
+      .catch((e) => console.error('Election settings background load error:', e));
 
     db.getMyVotes(user.id, selectedElectionId)
-      .then((v) => { if (isMounted) setMyVotes(v); })
-      .catch((e) => console.error("My votes background load error:", e));
+      .then((v) => {
+        if (isMounted) setMyVotes(v);
+      })
+      .catch((e) => console.error('My votes background load error:', e));
 
     if (db.getMyAspirantProfile) {
       db.getMyAspirantProfile(user.matricNo, selectedElectionId)
-        .then((asp) => { if (isMounted) setMyAspirantProfile(asp); })
-        .catch((e) => console.error("Aspirant profile background load error:", e));
+        .then((asp) => {
+          if (isMounted) setMyAspirantProfile(asp);
+        })
+        .catch((e) => console.error('Aspirant profile background load error:', e));
     }
 
     return () => {
       isMounted = false;
     };
-  }, [user.id, user.matricNo, selectedElectionId]);
+  }, [user.id, user.matricNo, selectedElectionId, elections]);
 
   const normalizedUserMatric = user.matricNo?.toLowerCase().trim();
-  const myCandidateProfile = candidates.find(c => c.matricNo?.toLowerCase().trim() === normalizedUserMatric);
+  const myCandidateProfile = candidates.find(
+    (c) => c.matricNo?.toLowerCase().trim() === normalizedUserMatric
+  );
 
   useEffect(() => {
     let isMounted = true;
     let intervalId: any = null;
 
-    if (myCandidateProfile) {
-       const fetchLiveCount = async () => {
-           try {
-               const count = await db.getCandidateVoteCount(myCandidateProfile.id);
-               if (isMounted) setMyLiveVoteCount(count);
-           } catch (e) {
-               console.error("Live count error", e);
-           }
-       };
-       fetchLiveCount(); // initial fetch
-       intervalId = setInterval(fetchLiveCount, 5000); // poll every 5 seconds
+    if (myCandidateProfile && selectedElectionId) {
+      const fetchLiveCount = async () => {
+        try {
+          const count = await db.getCandidateVoteCount(myCandidateProfile.id, selectedElectionId);
+          if (isMounted) setMyLiveVoteCount(count);
+        } catch (e) {
+          console.error('Live count error', e);
+        }
+      };
+      fetchLiveCount();
+      intervalId = setInterval(fetchLiveCount, 5000);
     } else {
-       setMyLiveVoteCount(0);
+      setMyLiveVoteCount(0);
     }
 
     return () => {
-        isMounted = false;
-        if (intervalId) clearInterval(intervalId);
+      isMounted = false;
+      if (intervalId) clearInterval(intervalId);
     };
-  }, [myCandidateProfile?.id]);
+  }, [myCandidateProfile?.id, selectedElectionId]);
 
   const handleAnalyze = async (candidate: Candidate) => {
     setAnalyzingId(candidate.id);
     const result = await analyzeManifesto(candidate.name, candidate.manifesto);
-    setAiAnalysis(prev => ({ ...prev, [candidate.id]: result }));
+    setAiAnalysis((prev) => ({ ...prev, [candidate.id]: result }));
     setAnalyzingId(null);
   };
 
   const getPendingVotes = () => {
-     return Object.entries(selectedCandidates).filter(([position, candidateId]) => {
-        const hasVoted = myVotes.some(v => v.position === position);
-        return !hasVoted && candidateId;
+    return Object.entries(selectedCandidates).filter(([position, candidateId]) => {
+      const hasVoted = myVotes.some((v) => v.position === position);
+      return !hasVoted && candidateId;
     });
   };
 
+  const getVoterEligibility = (): { eligible: boolean; reason?: string } => {
+    if (!activeElection) return { eligible: false, reason: 'No election selected.' };
+    if (
+      activeElection.eligibleLevels &&
+      !activeElection.eligibleLevels.includes('All') &&
+      (!user.level || !activeElection.eligibleLevels.includes(user.level))
+    ) {
+      return {
+        eligible: false,
+        reason: `Your level (${user.level || 'N/A'}) is not eligible for this election (${activeElection.eligibleLevels.join(', ')} only).`
+      };
+    }
+    if (
+      activeElection.eligibleDepartments &&
+      !activeElection.eligibleDepartments.includes('All') &&
+      (!user.department || !activeElection.eligibleDepartments.includes(user.department))
+    ) {
+      return {
+        eligible: false,
+        reason: `Your department (${user.department}) is not eligible for this election (${activeElection.eligibleDepartments.join(', ')} only).`
+      };
+    }
+    return { eligible: true };
+  };
+
+  const eligibility = getVoterEligibility();
+
   const isVotingOpen = () => {
-      if (!settings) return false;
-      const now = new Date();
-      const start = new Date(settings.startDate);
-      const end = new Date(settings.endDate);
-      end.setHours(23, 59, 59, 999);
-      return settings.isVotingEnabled && now >= start && now <= end;
+    if (!activeElection || !settings || !eligibility.eligible) return false;
+    if (activeElection.status !== 'live' || !activeElection.isVotingEnabled || !settings.isVotingEnabled) {
+      return false;
+    }
+    const now = new Date();
+    const start = new Date(settings.startDate || activeElection.startDate);
+    const end = new Date(settings.endDate || activeElection.endDate);
+    end.setHours(23, 59, 59, 999);
+    return now >= start && now <= end;
   };
 
   const getStatusMessage = () => {
-      if (!settings) return "";
-      if (!settings.isVotingEnabled) return "Election is currently closed by the administration.";
-      const now = new Date();
-      if (now < new Date(settings.startDate)) return `Voting has not started yet. Opens: ${settings.startDate}`;
-      if (now > new Date(settings.endDate)) return `Voting has ended. Closed: ${settings.endDate}`;
-      return "";
+    if (!activeElection) return 'No election is currently available.';
+    if (!eligibility.eligible) return eligibility.reason || 'You are not eligible to vote in this election.';
+    if (activeElection.status !== 'live' || !activeElection.isVotingEnabled || !settings?.isVotingEnabled) {
+      return `Election "${activeElection.title}" is currently ${activeElection.status.toUpperCase()} and not open for voting.`;
+    }
+    const now = new Date();
+    const start = new Date(settings.startDate || activeElection.startDate);
+    const end = new Date(settings.endDate || activeElection.endDate);
+    end.setHours(23, 59, 59, 999);
+    if (now < start) return `Voting has not started yet. Opens: ${settings.startDate || activeElection.startDate}`;
+    if (now > end) return `Voting has ended. Closed: ${settings.endDate || activeElection.endDate}`;
+    return '';
   };
 
   const handleInitiateVote = () => {
@@ -536,17 +610,21 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
               'bg-amber-500/20 text-amber-300 border border-amber-500/30'
             }`}>
               {activeElection?.status === 'live' && <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse mr-1"></span>}
-              {activeElection?.status?.toUpperCase() || 'LIVE'}
+              {activeElection?.status?.toUpperCase() || 'NO ELECTION'}
             </span>
-            <span className="text-xs text-slate-400">Tenure: <strong className="text-white">{activeElection?.session || '2024/2025'}</strong></span>
+            <span className="text-xs text-slate-400">
+              Tenure: <strong className="text-white">{activeElection?.academicSession || activeElection?.session || '—'}</strong>
+            </span>
           </div>
           <h2 className="text-lg font-bold text-white mt-1">
-            {activeElection?.title || 'NACOS General Elections 2024/2025'}
+            {activeElection?.title || 'No Active Election Configured'}
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            {activeElection?.status === 'live' 
-              ? 'Official ballot is active. Select your preferred candidates below and submit your vote.'
-              : `Voting is currently ${activeElection?.status}. Scheduled: ${activeElection?.startDate} to ${activeElection?.endDate}.`}
+            {!activeElection
+              ? 'No election records are currently available in the portal.'
+              : activeElection.status === 'live' && activeElection.isVotingEnabled
+                ? 'Official ballot is active. Select your preferred candidates below and submit your vote.'
+                : `Voting is currently ${activeElection.status.toUpperCase()}. Schedule: ${activeElection.startDate} to ${activeElection.endDate}.`}
           </p>
         </div>
 

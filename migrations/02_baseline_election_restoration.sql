@@ -1,15 +1,41 @@
 -- ==============================================================================
--- NACOS E-VOTING SYSTEM — STEP 02: BASELINE ELECTION RESTORATION
--- Safe for Live Production: Non-destructive, idempotent
+-- NACOS E-VOTING SYSTEM — STEP 02: SNAPSHOT BASELINE & SAFE ELECTION RESTORATION
+-- Safe for Live Production: Non-destructive, idempotent, NEVER reopens historical elections.
 -- Purpose:
--- 1. Ensure public.elections table has all required columns.
--- 2. Restore the baseline record for 'nacos-election-2024' (so foreign keys can reference it).
--- 3. Sync start/end dates and voting enabled state with current live parameters.
+-- 1. Record dynamic pre-migration counts in private schema _ops.migration_snapshot
+--    (outside PostgREST exposure) so Migration 06 verifies zero data loss dynamically.
+-- 2. Ensure public.elections exists with canonical columns (no duplicate 'session' col).
+-- 3. Insert 'nacos-election-2024' ONLY if absent, defaulting safely to closed/disabled.
+--    Uses ON CONFLICT (id) DO NOTHING — preserves existing live/closed rows untouched.
 -- ==============================================================================
 
 BEGIN;
 
--- 1. Create elections table if it doesn't already exist
+-- 1. Create private _ops schema (hidden from PostgREST API roles)
+CREATE SCHEMA IF NOT EXISTS _ops;
+REVOKE ALL ON SCHEMA _ops FROM PUBLIC, anon, authenticated;
+
+CREATE TABLE IF NOT EXISTS _ops.migration_snapshot (
+    table_name TEXT PRIMARY KEY,
+    row_count BIGINT NOT NULL,
+    max_vote_timestamp BIGINT,
+    captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+REVOKE ALL ON TABLE _ops.migration_snapshot FROM PUBLIC, anon, authenticated;
+
+-- Capture initial baseline snapshot once (preserved if script is re-run)
+INSERT INTO _ops.migration_snapshot (table_name, row_count, max_vote_timestamp)
+SELECT 'users', COUNT(*), NULL FROM public.users
+UNION ALL SELECT 'votes', COUNT(*), MAX(timestamp) FROM public.votes
+UNION ALL SELECT 'candidates', COUNT(*), NULL FROM public.candidates
+UNION ALL SELECT 'positions', COUNT(*), NULL FROM public.positions
+UNION ALL SELECT 'aspirants', COUNT(*), NULL FROM public.aspirants
+UNION ALL SELECT 'elections', COUNT(*), NULL FROM public.elections
+UNION ALL SELECT 'settings', COUNT(*), NULL FROM public.settings
+UNION ALL SELECT 'audit_logs', COUNT(*), NULL FROM public.audit_logs
+ON CONFLICT (table_name) DO NOTHING;
+
+-- 2. Ensure public.elections exists for fresh staging environments
 CREATE TABLE IF NOT EXISTS public.elections (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -17,7 +43,7 @@ CREATE TABLE IF NOT EXISTS public.elections (
     description TEXT DEFAULT '',
     start_date TEXT NOT NULL,
     end_date TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'draft',
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'scheduled', 'live', 'closed', 'archived')),
     is_voting_enabled BOOLEAN NOT NULL DEFAULT false,
     eligible_levels TEXT[] DEFAULT ARRAY['All']::TEXT[],
     eligible_departments TEXT[] DEFAULT ARRAY['All']::TEXT[],
@@ -30,7 +56,7 @@ CREATE TABLE IF NOT EXISTS public.elections (
     updated_at BIGINT DEFAULT (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT
 );
 
--- 2. Non-destructively add any missing columns if table already existed
+-- 3. Non-destructively ensure all expected columns exist on public.elections
 ALTER TABLE public.elections
     ADD COLUMN IF NOT EXISTS academic_session TEXT DEFAULT '2024/2025',
     ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '',
@@ -45,30 +71,12 @@ ALTER TABLE public.elections
     ADD COLUMN IF NOT EXISTS created_at BIGINT DEFAULT (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT,
     ADD COLUMN IF NOT EXISTS updated_at BIGINT DEFAULT (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT;
 
--- 3. Add column 'session' as alias column if not already present
--- (Ensures backward compatibility if legacy queries select or insert 'session')
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns 
-        WHERE table_schema = 'public' AND table_name = 'elections' AND column_name = 'session'
-    ) THEN
-        ALTER TABLE public.elections ADD COLUMN session TEXT DEFAULT '2024/2025';
-    END IF;
-END $$;
-
--- 4. Sync 'session' column from 'academic_session'
-UPDATE public.elections
-SET session = academic_session
-WHERE session IS NULL OR session = '';
-
--- 5. Restore the baseline live election record if missing
--- (Uses ID 'nacos-election-2024' which matches all 2,754 votes, 22 candidates, 18 positions, 24 aspirants)
+-- 4. Restore baseline election record ONLY if it does not already exist.
+-- CRITICAL: Kept closed & voting disabled by default; NEVER alters existing rows!
 INSERT INTO public.elections (
     id,
     title,
     academic_session,
-    session,
     description,
     start_date,
     end_date,
@@ -88,30 +96,23 @@ VALUES (
     'nacos-election-2024',
     'NACOS General Elections 2024/2025',
     '2024/2025',
-    '2024/2025',
-    'The official live executive election for the Nigeria Association of Computing Students (NACOS).',
+    'Historical executive election for the Nigeria Association of Computing Students (NACOS).',
     '2024-05-01',
     '2026-11-08',
-    'live',
-    true,
+    'closed',
+    false,
     ARRAY['All']::TEXT[],
     ARRAY['All']::TEXT[],
-    true,
+    false,
     true,
     '2.50',
     false,
     'admin-1',
     1714521600000,
-    (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT
+    1714521600000
 )
-ON CONFLICT (id) DO UPDATE SET
-    academic_session = EXCLUDED.academic_session,
-    session = EXCLUDED.session,
-    status = EXCLUDED.status,
-    is_voting_enabled = EXCLUDED.is_voting_enabled,
-    updated_at = (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT;
+ON CONFLICT (id) DO NOTHING;
 
--- 6. Reload PostgREST schema cache
 NOTIFY pgrst, 'reload schema';
 
 COMMIT;

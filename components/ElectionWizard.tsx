@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { Election, ElectionStatus, Position, DEFAULT_ELECTION_ID } from '../types';
 import { Button } from './Button';
+import { db } from '../services/mockDb';
 
 interface ElectionWizardProps {
   isOpen: boolean;
@@ -61,15 +62,18 @@ export const ElectionWizard: React.FC<ElectionWizardProps> = ({
   const availableLevels = ['ND I', 'ND II', 'HND I', 'HND II'];
 
   useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+
     if (initialElection) {
       setId(initialElection.id);
       setTitle(initialElection.title);
-      setSession(initialElection.session || '2025/2026');
+      setSession(initialElection.academicSession || initialElection.session || '2025/2026');
       setDescription(initialElection.description || '');
       setStartDate(initialElection.startDate ? initialElection.startDate.split('T')[0] : '');
       setEndDate(initialElection.endDate ? initialElection.endDate.split('T')[0] : '');
       setStatus(initialElection.status);
-      setIsVotingEnabled(initialElection.isVotingEnabled);
+      setIsVotingEnabled(initialElection.status === 'live' && Boolean(initialElection.isVotingEnabled));
 
       if (initialElection.eligibleLevels && !initialElection.eligibleLevels.includes('All')) {
         setAllLevelsEligible(false);
@@ -92,26 +96,17 @@ export const ElectionWizard: React.FC<ElectionWizardProps> = ({
       setMinCgpaRequirement(initialElection.minCgpaRequirement || '2.50');
       setAllowConcurrentLive(!!initialElection.allowConcurrentLive);
 
-      // Positions
-      const filtered = existingPositions.filter(p => (p.electionId || DEFAULT_ELECTION_ID) === initialElection.id);
-      if (filtered.length > 0) {
-        setElectionPositions(filtered);
-      } else {
-        // Provide standard positions template
-        setElectionPositions([
-          { name: 'President', price: 5000, eligibleLevel: 'HND II', electionId: initialElection.id },
-          { name: 'Vice President', price: 4000, eligibleLevel: 'HND I', electionId: initialElection.id },
-          { name: 'General Secretary', price: 3000, eligibleLevel: 'All', electionId: initialElection.id },
-          { name: 'Financial Secretary', price: 3000, eligibleLevel: 'All', electionId: initialElection.id },
-          { name: 'Treasurer', price: 3000, eligibleLevel: 'All', electionId: initialElection.id },
-          { name: 'Director of Socials', price: 2500, eligibleLevel: 'All', electionId: initialElection.id },
-          { name: 'P.R.O', price: 2500, eligibleLevel: 'All', electionId: initialElection.id },
-          { name: 'Director of Sports', price: 2500, eligibleLevel: 'All', electionId: initialElection.id },
-          { name: 'Director of Software', price: 2500, eligibleLevel: 'All', electionId: initialElection.id }
-        ]);
-      }
+      const fallbackFiltered = existingPositions.filter(p => (p.electionId || DEFAULT_ELECTION_ID) === initialElection.id);
+      setElectionPositions(fallbackFiltered);
+
+      db.getPositions(initialElection.id)
+        .then((fetchedPositions) => {
+          if (active) {
+            setElectionPositions(fetchedPositions);
+          }
+        })
+        .catch(() => {});
     } else {
-      // New Election default
       const defaultId = `election-${Date.now().toString(36)}`;
       setId(defaultId);
       setTitle('');
@@ -132,7 +127,7 @@ export const ElectionWizard: React.FC<ElectionWizardProps> = ({
       setMinCgpaRequirement('2.50');
       setAllowConcurrentLive(false);
 
-      // Standard positions template
+      // Standard positions template only for brand-new elections
       setElectionPositions([
         { name: 'President', price: 5000, eligibleLevel: 'HND II', electionId: defaultId },
         { name: 'Vice President', price: 4000, eligibleLevel: 'HND I', electionId: defaultId },
@@ -147,6 +142,7 @@ export const ElectionWizard: React.FC<ElectionWizardProps> = ({
     }
     setCurrentStep(1);
     setError(null);
+    return () => { active = false; };
   }, [initialElection, isOpen, departments]);
 
   if (!isOpen) return null;
@@ -264,7 +260,7 @@ export const ElectionWizard: React.FC<ElectionWizardProps> = ({
     setError(null);
 
     const finalStatus = targetStatus || status;
-    const finalVotingEnabled = finalStatus === 'live' ? true : isVotingEnabled;
+    const finalVotingEnabled = finalStatus === 'live';
 
     const payload: Omit<Election, 'createdAt' | 'updatedAt'> = {
       id: id || `election-${Date.now().toString(36)}`,

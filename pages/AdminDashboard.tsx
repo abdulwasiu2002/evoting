@@ -3,7 +3,7 @@ import React, { useEffect, useState } from 'react';
 import { 
   User, Candidate, AuditLog, Vote, ElectionSettings, Position, Aspirant, 
   PaymentStatus, OutgoingExecutive, ExecutiveStatus, Election, ElectionStatus, 
-  DEFAULT_ELECTION, DEFAULT_ELECTION_ID 
+  DEFAULT_ELECTION_ID 
 } from '../types';
 import { ElectionWizard } from '../components/ElectionWizard';
 import { 
@@ -12,20 +12,21 @@ import {
   Award, ShieldCheck, Users, ExternalLink, Plus, Check, Search, Filter, Clock, Play, Power
 } from 'lucide-react';
 import { db } from '../services/mockDb';
+import { sessionService } from '../services/sessionService';
 import { Button } from '../components/Button';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { isSupabaseConfigured } from '../services/supabaseClient';
 import DatePicker from 'react-datepicker';
 import 'react-datepicker/dist/react-datepicker.css';
 
 export const AdminDashboard: React.FC = () => {
+  const currentAdminId = sessionService.getValidUser()?.id || 'admin-1';
   const [activeTab, setActiveTab] = useState<'analytics' | 'elections' | 'pending' | 'aspirants' | 'results' | 'candidates' | 'positions' | 'departments' | 'audit' | 'settings' | 'executives'>('analytics');
 
   // Multi-Election State
   const [elections, setElections] = useState<Election[]>([]);
-  const [selectedElectionId, setSelectedElectionId] = useState<string>(DEFAULT_ELECTION_ID);
+  const [selectedElectionId, setSelectedElectionId] = useState<string>('');
   const [selectedElection, setSelectedElection] = useState<Election | null>(null);
   const [isWizardOpen, setIsWizardOpen] = useState(false);
   const [wizardElection, setWizardElection] = useState<Election | null>(null);
@@ -93,7 +94,7 @@ export const AdminDashboard: React.FC = () => {
         if (current) {
           setSelectedElectionId(current.id);
         } else {
-          setSelectedElectionId(DEFAULT_ELECTION_ID);
+          setSelectedElectionId('');
         }
       }
       setSelectedElection(current);
@@ -105,30 +106,44 @@ export const AdminDashboard: React.FC = () => {
   };
 
   const handleRestoreBaselineElection = async () => {
+    if (!confirm('Verify baseline election record (nacos-election-2024)? If missing, it will be registered as CLOSED with historical dates preserved.')) {
+      return;
+    }
     try {
-      setElectionActionMsg({ text: 'Registering baseline NACOS 2024/2025 live election in database...', type: 'success' });
-      const created = await db.createElection('admin-1', {
+      const existing = await db.getElection(DEFAULT_ELECTION_ID);
+      if (existing) {
+        setElectionActionMsg({
+          text: `Baseline election "${existing.title}" already exists (Status: ${existing.status.toUpperCase()}). No changes were made.`,
+          type: 'success'
+        });
+        await fetchElections();
+        setTimeout(() => setElectionActionMsg(null), 4000);
+        return;
+      }
+
+      setElectionActionMsg({ text: 'Registering historical NACOS 2024/2025 baseline election as closed...', type: 'success' });
+      const created = await db.createElection(currentAdminId, {
         id: DEFAULT_ELECTION_ID,
         title: 'NACOS General Elections 2024/2025',
         session: '2024/2025',
         academicSession: '2024/2025',
-        description: 'The official live executive election for the Nigeria Association of Computing Students (NACOS).',
+        description: 'Historical baseline executive election for the Nigeria Association of Computing Students (NACOS).',
         startDate: '2024-05-01',
         endDate: '2026-11-08',
-        status: 'live',
-        isVotingEnabled: true,
+        status: 'closed',
+        isVotingEnabled: false,
         eligibleLevels: ['All'],
         eligibleDepartments: ['All'],
-        aspirantRegistrationOpen: true,
+        aspirantRegistrationOpen: false,
         aspirantFeeRequired: true,
         minCgpaRequirement: '2.50',
         allowConcurrentLive: false,
-        createdBy: 'admin-1'
+        createdBy: currentAdminId
       });
       await fetchElections();
       setSelectedElectionId(created.id);
       setSelectedElection(created);
-      setElectionActionMsg({ text: 'Baseline election successfully registered in database!', type: 'success' });
+      setElectionActionMsg({ text: 'Baseline election registered cleanly in closed historical state.', type: 'success' });
       setTimeout(() => setElectionActionMsg(null), 4000);
     } catch (err: any) {
       setElectionActionMsg({ text: `Failed to register baseline election: ${err.message}`, type: 'error' });
@@ -153,23 +168,19 @@ export const AdminDashboard: React.FC = () => {
       const existing = elections.find(e => e.id === electionData.id);
       let saved: Election;
       if (existing) {
-        saved = await db.updateElection('admin-1', electionData);
+        saved = await db.updateElection(currentAdminId, electionData);
       } else {
-        saved = await db.createElection('admin-1', electionData);
+        saved = await db.createElection(currentAdminId, electionData);
       }
 
-      if (newPositions && newPositions.length > 0) {
-        const existingPos = await db.getPositions(saved.id);
-        for (const p of newPositions) {
-          if (!existingPos.some(ep => ep.name.toLowerCase() === p.name.toLowerCase())) {
-            await db.addPosition('admin-1', p.name, p.price, p.eligibleLevel, saved.id);
-          }
-        }
+      if (newPositions) {
+        await db.syncElectionPositions(currentAdminId, saved.id, newPositions);
       }
 
-      const all = await fetchElections();
+      await fetchElections();
       setSelectedElectionId(saved.id);
       setSelectedElection(saved);
+      await fetchPositions(saved.id);
       setIsWizardOpen(false);
       setWizardElection(null);
       setElectionActionMsg({ text: `Election "${saved.title}" saved successfully!`, type: 'success' });
@@ -181,24 +192,24 @@ export const AdminDashboard: React.FC = () => {
 
   const handleStatusChange = async (electionId: string, newStatus: ElectionStatus) => {
     try {
-      await db.setElectionStatus('admin-1', electionId, newStatus);
+      await db.setElectionStatus(currentAdminId, electionId, newStatus);
       await fetchElections();
       setElectionActionMsg({ text: `Election status updated to "${newStatus.toUpperCase()}"`, type: 'success' });
       setTimeout(() => setElectionActionMsg(null), 3000);
     } catch (err: any) {
-      alert("Error changing election status: " + err.message);
+      setElectionActionMsg({ text: `Error changing election status: ${err.message}`, type: 'error' });
     }
   };
 
   const handleArchiveElection = async (electionId: string) => {
     if (confirm("Archive this election? It will become read-only and preserved for historical reporting.")) {
       try {
-        await db.archiveElection('admin-1', electionId);
+        await db.archiveElection(currentAdminId, electionId);
         await fetchElections();
         setElectionActionMsg({ text: "Election archived successfully.", type: 'success' });
         setTimeout(() => setElectionActionMsg(null), 3000);
       } catch (err: any) {
-        alert("Error archiving election: " + err.message);
+        setElectionActionMsg({ text: `Error archiving election: ${err.message}`, type: 'error' });
       }
     }
   };
@@ -206,22 +217,24 @@ export const AdminDashboard: React.FC = () => {
   const handleDeleteElection = async (electionId: string) => {
     if (confirm("Are you sure you want to delete this election draft? If votes exist, deletion will be blocked.")) {
       try {
-        await db.deleteElection('admin-1', electionId);
+        await db.deleteElection(currentAdminId, electionId);
         await fetchElections();
         setElectionActionMsg({ text: "Election deleted successfully.", type: 'success' });
         setTimeout(() => setElectionActionMsg(null), 3000);
       } catch (err: any) {
-        alert(err.message);
+        setElectionActionMsg({ text: err.message, type: 'error' });
       }
     }
   };
 
   const handleDuplicateElection = async (source: Election) => {
     const cloneId = `election-${Date.now().toString(36)}`;
+    const sessionValue = source.academicSession || source.session || '2025/2026';
     const clonedData: Omit<Election, 'createdAt' | 'updatedAt'> = {
       id: cloneId,
       title: `${source.title} (Clone)`,
-      session: source.session,
+      academicSession: sessionValue,
+      session: sessionValue,
       description: `Cloned from ${source.title}`,
       startDate: new Date().toISOString().split('T')[0],
       endDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
@@ -231,14 +244,16 @@ export const AdminDashboard: React.FC = () => {
       eligibleDepartments: source.eligibleDepartments,
       aspirantRegistrationOpen: source.aspirantRegistrationOpen,
       aspirantFeeRequired: source.aspirantFeeRequired,
-      createdBy: 'admin-1'
+      minCgpaRequirement: source.minCgpaRequirement || '2.50',
+      allowConcurrentLive: source.allowConcurrentLive,
+      createdBy: currentAdminId
     };
 
     try {
       const sourcePositions = await db.getPositions(source.id);
-      const newElection = await db.createElection('admin-1', clonedData);
+      const newElection = await db.createElection(currentAdminId, clonedData);
       for (const pos of sourcePositions) {
-        await db.addPosition('admin-1', pos.name, pos.price, pos.eligibleLevel, newElection.id);
+        await db.addPosition(currentAdminId, pos.name, pos.price, pos.eligibleLevel, newElection.id);
       }
       await fetchElections();
       setSelectedElectionId(newElection.id);
@@ -246,7 +261,7 @@ export const AdminDashboard: React.FC = () => {
       setElectionActionMsg({ text: `Cloned into new draft election "${newElection.title}"`, type: 'success' });
       setTimeout(() => setElectionActionMsg(null), 4000);
     } catch (err: any) {
-      alert("Failed to duplicate election: " + err.message);
+      setElectionActionMsg({ text: `Failed to duplicate election: ${err.message}`, type: 'error' });
     }
   };
 
@@ -301,8 +316,8 @@ export const AdminDashboard: React.FC = () => {
     return chartData;
   };
 
-  const fetchDepartmentStats = async () => {
-      const stats = await db.getDepartmentStats();
+  const fetchDepartmentStats = async (electionId = selectedElectionId) => {
+      const stats = await db.getDepartmentStats(electionId);
       setDepartmentStats(stats);
   }
 
@@ -317,7 +332,7 @@ export const AdminDashboard: React.FC = () => {
   }
 
   const fetchAudit = async (electionId = selectedElectionId) => {
-      const audit = await db.getAuditLogs('admin-1', electionId);
+      const audit = await db.getAuditLogs(currentAdminId, electionId);
       setLogs(audit);
   }
 
@@ -340,6 +355,12 @@ export const AdminDashboard: React.FC = () => {
         fetchPending();
       });
       return unsubscribe;
+    }
+
+    if (!selectedElectionId) {
+      if (activeTab === 'departments') fetchDepartments();
+      if (activeTab === 'executives') fetchExecutives();
+      return;
     }
 
     if (activeTab === 'aspirants') {
@@ -367,10 +388,10 @@ export const AdminDashboard: React.FC = () => {
 
     if (activeTab === 'analytics') {
         fetchResults();
-        fetchDepartmentStats();
-        fetchVoterBreakdown();
-        fetchElectionStats();
-        fetchAudit(); 
+        fetchDepartmentStats(selectedElectionId);
+        fetchVoterBreakdown(selectedElectionId);
+        fetchElectionStats(selectedElectionId);
+        fetchAudit(selectedElectionId); 
     }
 
     if (activeTab === 'candidates') {
@@ -409,7 +430,7 @@ export const AdminDashboard: React.FC = () => {
     
     setProcessingId(userId);
     try {
-        await db.processRegistration('admin-1', userId, approve, reason || undefined);
+        await db.processRegistration(currentAdminId, userId, approve, reason || undefined);
         setVerifyingUser(null);
         fetchPending(); 
     } catch (e: any) {
@@ -431,7 +452,7 @@ export const AdminDashboard: React.FC = () => {
       if (confirm(approve ? "Approve this aspirant? They will immediately become a candidate visible to voters." : "Reject this application?")) {
           setProcessingId(aspirantId);
           try {
-              await db.processAspirant('admin-1', aspirantId, approve);
+              await db.processAspirant(currentAdminId, aspirantId, approve);
               setReviewingAspirant(null);
               fetchAspirants();
           } catch (e: any) {
@@ -446,7 +467,7 @@ export const AdminDashboard: React.FC = () => {
       if (confirm("Confirm that you have received payment from this aspirant?")) {
           setProcessingId(aspirantId);
           try {
-              await db.verifyPayment('admin-1', aspirantId);
+              await db.verifyPayment(currentAdminId, aspirantId);
               fetchAspirants();
               if (reviewingAspirant?.id === aspirantId) {
                   setReviewingAspirant(prev => prev ? ({...prev, paymentStatus: PaymentStatus.PAID}) : null);
@@ -502,9 +523,9 @@ export const AdminDashboard: React.FC = () => {
     };
     try {
       if (isEditingCandidate && finalForm.id) {
-        await db.updateCandidate('admin-1', { ...(finalForm as Candidate), electionId: selectedElectionId }, selectedElectionId);
+        await db.updateCandidate(currentAdminId, { ...(finalForm as Candidate), electionId: selectedElectionId }, selectedElectionId);
       } else {
-        await db.addCandidate('admin-1', { ...(finalForm as Omit<Candidate, 'id'>), electionId: selectedElectionId }, selectedElectionId);
+        await db.addCandidate(currentAdminId, { ...(finalForm as Omit<Candidate, 'id'>), electionId: selectedElectionId }, selectedElectionId);
       }
       setIsCandidateModalOpen(false);
       fetchCandidates();
@@ -517,8 +538,12 @@ export const AdminDashboard: React.FC = () => {
 
   const handleDeleteCandidate = async (id: string) => {
     if (window.confirm("Are you sure you want to delete this candidate? This cannot be undone.")) {
-      await db.removeCandidate('admin-1', id, selectedElectionId);
-      fetchCandidates(selectedElectionId);
+      try {
+        await db.removeCandidate(currentAdminId, id, selectedElectionId);
+        fetchCandidates(selectedElectionId);
+      } catch (err: any) {
+        alert(err.message);
+      }
     }
   };
 
@@ -526,7 +551,7 @@ export const AdminDashboard: React.FC = () => {
     e.preventDefault();
     if (!newPosition.name.trim()) return;
     try {
-      await db.addPosition('admin-1', newPosition.name.trim(), Number(newPosition.price), newPosition.level, selectedElectionId);
+      await db.addPosition(currentAdminId, newPosition.name.trim(), Number(newPosition.price), newPosition.level, selectedElectionId);
       setNewPosition({ name: '', price: '0', level: 'All' });
       fetchPositions(selectedElectionId);
     } catch (err: any) {
@@ -535,9 +560,13 @@ export const AdminDashboard: React.FC = () => {
   };
 
   const handleRemovePosition = async (name: string) => {
-    if (window.confirm(`Delete position "${name}"? This won't delete existing candidates but might affect display.`)) {
-      await db.removePosition('admin-1', name, selectedElectionId);
-      fetchPositions(selectedElectionId);
+    if (window.confirm(`Delete position "${name}"? Positions with existing candidates or votes cannot be removed.`)) {
+      try {
+        await db.removePosition(currentAdminId, name, selectedElectionId);
+        fetchPositions(selectedElectionId);
+      } catch (err: any) {
+        alert(err.message);
+      }
     }
   };
 
@@ -545,7 +574,7 @@ export const AdminDashboard: React.FC = () => {
     e.preventDefault();
     if (!newDepartment.trim()) return;
     try {
-      await db.addDepartment('admin-1', newDepartment.trim());
+      await db.addDepartment(currentAdminId, newDepartment.trim());
       setNewDepartment('');
       fetchDepartments();
     } catch (err: any) {
@@ -555,8 +584,12 @@ export const AdminDashboard: React.FC = () => {
 
   const handleRemoveDepartment = async (name: string) => {
     if (window.confirm(`Delete department "${name}"?`)) {
-      await db.removeDepartment('admin-1', name);
-      fetchDepartments();
+      try {
+        await db.removeDepartment(currentAdminId, name);
+        fetchDepartments();
+      } catch (err: any) {
+        alert(err.message);
+      }
     }
   };
 
@@ -564,8 +597,9 @@ export const AdminDashboard: React.FC = () => {
       e.preventDefault();
       setLoading(true);
       try {
-          await db.updateElectionSettings('admin-1', { ...settings, electionId: selectedElectionId }, selectedElectionId);
-          alert("Election settings updated successfully.");
+          await db.updateElectionSettings(currentAdminId, { ...settings, electionId: selectedElectionId }, selectedElectionId);
+          setElectionActionMsg({ text: "Election settings updated successfully.", type: 'success' });
+          setTimeout(() => setElectionActionMsg(null), 3000);
       } catch (err: any) {
           alert("Error updating settings: " + err.message);
       } finally {
@@ -599,7 +633,7 @@ export const AdminDashboard: React.FC = () => {
 
   const handleDeleteExecutive = async (id: string) => {
       if (confirm('Are you sure you want to delete this executive?')) {
-          await db.deleteOutgoingExecutive('admin-1', id);
+          await db.deleteOutgoingExecutive(currentAdminId, id);
           fetchExecutives();
       }
   }
@@ -624,12 +658,11 @@ export const AdminDashboard: React.FC = () => {
           ...executiveForm,
           profileImage: executiveForm.profileImage || 'https://via.placeholder.com/400x500?text=No+Photo'
       };
-      // Type assertion safe because required fields are enforced in form
       try {
           if (finalForm.id) {
-              await db.updateOutgoingExecutive('admin-1', finalForm as OutgoingExecutive);
+              await db.updateOutgoingExecutive(currentAdminId, finalForm as OutgoingExecutive);
           } else {
-              await db.addOutgoingExecutive('admin-1', finalForm as Omit<OutgoingExecutive, 'id'|'createdAt'>);
+              await db.addOutgoingExecutive(currentAdminId, finalForm as Omit<OutgoingExecutive, 'id'|'createdAt'>);
           }
           setIsExecutiveModalOpen(false);
           fetchExecutives();
@@ -1107,12 +1140,12 @@ export const AdminDashboard: React.FC = () => {
                 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
               }`}>
                 {selectedElection?.status === 'live' && <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse mr-1"></span>}
-                {selectedElection?.status?.toUpperCase() || 'LIVE'}
+                {selectedElection?.status?.toUpperCase() || 'NO ELECTION'}
               </span>
-              <span className="text-xs text-slate-400">Session: <strong className="text-white">{selectedElection?.session || '2024/2025'}</strong></span>
+              <span className="text-xs text-slate-400">Session: <strong className="text-white">{selectedElection?.academicSession || selectedElection?.session || '—'}</strong></span>
             </div>
             <h2 className="text-base sm:text-lg font-bold text-white mt-0.5 truncate">
-              {selectedElection?.title || 'NACOS General Elections 2024/2025'}
+              {selectedElection?.title || 'No Election Selected'}
             </h2>
           </div>
         </div>
@@ -1125,7 +1158,7 @@ export const AdminDashboard: React.FC = () => {
               onClick={handleRestoreBaselineElection}
               className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs py-1.5"
             >
-              Restore 2024/2025 Baseline
+              Restore 2024/2025 Baseline (Closed)
             </Button>
           ) : (
             <select
@@ -1135,21 +1168,23 @@ export const AdminDashboard: React.FC = () => {
             >
               {elections.map((el) => (
                 <option key={el.id} value={el.id}>
-                  [{el.status.toUpperCase()}] {el.title} ({el.session})
+                  [{el.status.toUpperCase()}] {el.title} ({el.academicSession || el.session})
                 </option>
               ))}
             </select>
           )}
 
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => handleOpenWizard(selectedElection)}
-            className="bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700 text-xs py-1.5"
-          >
-            <Edit3 className="w-3.5 h-3.5 mr-1" />
-            Configure
-          </Button>
+          {selectedElection && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => handleOpenWizard(selectedElection)}
+              className="bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700 text-xs py-1.5"
+            >
+              <Edit3 className="w-3.5 h-3.5 mr-1" />
+              Configure
+            </Button>
+          )}
 
           <Button
             variant="primary"
@@ -1503,9 +1538,10 @@ export const AdminDashboard: React.FC = () => {
             const filteredElections = elections.filter((el) => {
               const matchesStatus = electionFilterStatus === 'all' || el.status === electionFilterStatus;
               const q = electionSearchQuery.trim().toLowerCase();
+              const sessionLabel = (el.academicSession || el.session || '').toLowerCase();
               const matchesSearch = !q ||
                 el.title.toLowerCase().includes(q) ||
-                el.session.toLowerCase().includes(q) ||
+                sessionLabel.includes(q) ||
                 (el.description && el.description.toLowerCase().includes(q)) ||
                 (el.eligibleDepartments && el.eligibleDepartments.some(d => d.toLowerCase().includes(q)));
               return matchesStatus && matchesSearch;
@@ -1587,7 +1623,7 @@ export const AdminDashboard: React.FC = () => {
                           </span>
 
                           <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200">
-                            Session: <strong className="text-slate-900">{el.session}</strong>
+                            Session: <strong className="text-slate-900">{el.academicSession || el.session}</strong>
                           </span>
 
                           {isCurrentScope && (
@@ -1599,7 +1635,7 @@ export const AdminDashboard: React.FC = () => {
 
                           {isBaseline && (
                             <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                              Primary Live Election
+                              Baseline NACOS Record
                             </span>
                           )}
                         </div>
@@ -2340,7 +2376,7 @@ export const AdminDashboard: React.FC = () => {
         initialElection={wizardElection}
         departments={departments}
         existingPositions={positions}
-        adminId="admin-1"
+        adminId={currentAdminId}
       />
 
       {/* REVIEW ASPIRANT MODAL */}
