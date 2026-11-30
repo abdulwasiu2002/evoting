@@ -38,7 +38,7 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
       if (existingUser.role === UserRole.ADMIN) {
         navigate('/admin', { replace: true });
       } else if (existingUser.role === UserRole.STUDENT) {
-        navigate('/dashboard', { replace: true });
+        navigate(existingUser.status === 'approved' ? '/dashboard' : '/account-status', { replace: true });
       }
     }
   }, [navigate]);
@@ -61,7 +61,7 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
       if (user.role === UserRole.ADMIN) {
         navigate('/admin');
       } else {
-        navigate('/dashboard');
+        navigate(user.status === 'approved' ? '/dashboard' : '/account-status');
       }
     } catch (err: any) {
       const msg = err.message || 'Login failed';

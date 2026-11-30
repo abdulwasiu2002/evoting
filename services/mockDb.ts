@@ -3,8 +3,11 @@ import {
   ElectionSettings, Aspirant, PaymentStatus, OutgoingExecutive, ExecutiveStatus,
   Election, ElectionStatus, DEFAULT_ELECTION, DEFAULT_ELECTION_ID 
 } from '../types';
-import { sendEmail } from './emailService';
 import { supabase, isSupabaseConfigured } from './supabaseClient';
+import { FunctionsHttpError } from '@supabase/supabase-js';
+import { isAspirantRegistrationAvailable } from './aspirantRegistration';
+import { getStudentElectionVotes } from './voteState';
+import { updatePasswordWithAuth } from './passwordRecovery';
 
 // --- CONFIGURATION ---
 const USE_MOCK_DB = !isSupabaseConfigured(); 
@@ -159,7 +162,8 @@ export interface IDatabaseService {
   
   // Auth & Session
   login(matricNoOrEmail: string, password: string): Promise<User>;
-  register(data: Omit<User, 'id' | 'role' | 'status' | 'createdAt'>): Promise<User>;
+  register(data: Omit<User, 'id' | 'role' | 'status' | 'createdAt'> & { idCardFile?: File }): Promise<User>;
+  uploadStudentIdCard(file: File): Promise<void>;
   requestPasswordReset(identifierOrEmail: string): Promise<{ message: string }>;
   completePasswordReset(newPassword: string): Promise<void>;
   claimLegacyAccount(matricNo: string, legacyPassword: string, email: string, newPassword: string): Promise<{ message: string }>;
@@ -175,6 +179,7 @@ export interface IDatabaseService {
       position: string, cgpa: string, manifesto: string, passportUrl: string, resultUrl: string, address: string, phone: string
   }, electionId?: string): Promise<void>;
   getAspirants(electionId?: string): Promise<Aspirant[]>;
+  getMyAspirants(matricNo: string): Promise<Aspirant[]>;
   getMyAspirantProfile(matricNo: string, electionId?: string): Promise<Aspirant | null>;
   processAspirant(adminId: string, aspirantId: string, approved: boolean): Promise<void>;
   
@@ -190,8 +195,10 @@ export interface IDatabaseService {
   removeCandidate(adminId: string, candidateId: string, electionId?: string): Promise<void>;
   castVote(studentId: string, candidateId: string, position: string, electionId?: string): Promise<Vote>;
   getMyVotes(studentId: string, electionId?: string): Promise<Vote[]>;
+  getMyElectionEligibility(user: User, electionId: string): Promise<{ eligible: boolean; reason?: string }>;
+  getMyVotingProgress(studentId: string, electionId: string): Promise<{ positions: { position: string; voted: boolean }[]; completed: number; total: number }>;
   getResults(electionId?: string): Promise<{candidateId: string, count: number}[]>;
-  getCandidateVoteCount(candidateId: string, electionId?: string): Promise<number>;
+  getMyCandidateVoteCount(studentMatricNo: string, electionId?: string): Promise<number | null>;
   
   // Analytics
   getAuditLogs(adminId: string, electionId?: string): Promise<AuditLog[]>;
@@ -710,7 +717,7 @@ export class MockDB implements IDatabaseService {
     // Handled via sessionService in Demo Mode
   }
 
-  async register(data: Omit<User, 'id' | 'role' | 'status' | 'createdAt'>): Promise<User> {
+  async register(data: Omit<User, 'id' | 'role' | 'status' | 'createdAt'> & { idCardFile?: File }): Promise<User> {
     await delay(500);
     const users = this.getItems<User>(USERS_KEY);
     const existingIndex = users.findIndex(u => u.matricNo === data.matricNo);
@@ -755,6 +762,10 @@ export class MockDB implements IDatabaseService {
     return newUser;
   }
 
+  async uploadStudentIdCard(_file: File): Promise<void> {
+    throw new Error('ID card upload is available after email confirmation in the live portal.');
+  }
+
   async getPendingUsers(): Promise<User[]> {
     await delay(200);
     return this.getItems<User>(USERS_KEY).filter(u => u.status === ApprovalStatus.PENDING);
@@ -775,8 +786,12 @@ export class MockDB implements IDatabaseService {
 
   // --- ASPIRANTS ---
   async registerAspirant(data: Omit<Aspirant, 'id' | 'status' | 'createdAt' | 'paymentStatus'>, electionId?: string): Promise<Aspirant> {
-    await delay(500);
     const targetElectionId = electionId || DEFAULT_ELECTION_ID;
+    const election = await this.getElection(targetElectionId);
+    if (!isAspirantRegistrationAvailable(election)) {
+      throw new Error('Aspirant registration is only available for scheduled or live elections currently accepting applications.');
+    }
+    await delay(500);
     const aspirants = this.getItems<Aspirant>(ASPIRANTS_KEY);
     if (aspirants.some(a => a.matricNo === data.matricNo && (a.electionId || DEFAULT_ELECTION_ID) === targetElectionId)) {
       throw new Error('You have already applied for this election.');
@@ -801,8 +816,8 @@ export class MockDB implements IDatabaseService {
   }, electionId?: string): Promise<void> {
       const targetElectionId = electionId || DEFAULT_ELECTION_ID;
       const election = await this.getElection(targetElectionId);
-      if (election && (election.aspirantRegistrationOpen === false || election.status === 'closed' || election.status === 'archived')) {
-        throw new Error(`Aspirant registration is closed for "${election.title}".`);
+      if (!isAspirantRegistrationAvailable(election)) {
+        throw new Error('Aspirant registration is only available for scheduled or live elections currently accepting applications.');
       }
 
       await this.register({
@@ -834,6 +849,13 @@ export class MockDB implements IDatabaseService {
     const targetElectionId = electionId || DEFAULT_ELECTION_ID;
     const aspirants = this.getItems<Aspirant>(ASPIRANTS_KEY);
     return aspirants.filter(a => (a.electionId || DEFAULT_ELECTION_ID) === targetElectionId);
+  }
+
+  async getMyAspirants(matricNo: string): Promise<Aspirant[]> {
+    const normalizedMatricNo = matricNo.trim().toLocaleLowerCase();
+    return this.getItems<Aspirant>(ASPIRANTS_KEY).filter(
+      (aspirant) => aspirant.matricNo.trim().toLocaleLowerCase() === normalizedMatricNo,
+    );
   }
 
   async getMyAspirantProfile(matricNo: string, electionId?: string): Promise<Aspirant | null> {
@@ -1025,7 +1047,27 @@ export class MockDB implements IDatabaseService {
   async getMyVotes(studentId: string, electionId?: string): Promise<Vote[]> {
     await delay(200);
     const targetElectionId = electionId || DEFAULT_ELECTION_ID;
-    return this.getItems<Vote>(VOTES_KEY).filter(v => v.studentId === studentId && (v.electionId || DEFAULT_ELECTION_ID) === targetElectionId);
+    return getStudentElectionVotes(
+      this.getItems<Vote>(VOTES_KEY).map((vote) => ({ ...vote, electionId: vote.electionId || DEFAULT_ELECTION_ID })),
+      studentId,
+      targetElectionId
+    );
+  }
+
+  async getMyElectionEligibility(user: User, electionId: string): Promise<{ eligible: boolean; reason?: string }> {
+    const election = this.getItems<Election>(ELECTIONS_KEY).find((candidate) => candidate.id === electionId);
+    if (!user || user.status !== ApprovalStatus.APPROVED) return { eligible: false, reason: 'Your registration is not approved.' };
+    if (!election || election.status !== 'live' || !election.isVotingEnabled) return { eligible: false, reason: 'Voting is not currently open for this election.' };
+    if (election.eligibleLevels?.length && !election.eligibleLevels.includes('All') && !election.eligibleLevels.includes(user.level || '')) return { eligible: false, reason: 'Your academic level is not eligible for this election.' };
+    if (election.eligibleDepartments?.length && !election.eligibleDepartments.includes('All') && !election.eligibleDepartments.includes(user.department)) return { eligible: false, reason: 'Your department is not eligible for this election.' };
+    return { eligible: true };
+  }
+
+  async getMyVotingProgress(studentId: string, electionId: string): Promise<{ positions: { position: string; voted: boolean }[]; completed: number; total: number }> {
+    const positions = await this.getPositions(electionId);
+    const votes = await this.getMyVotes(studentId, electionId);
+    const progress = positions.map(({ name }) => ({ position: name, voted: votes.some((vote) => vote.position.toLowerCase() === name.toLowerCase()) }));
+    return { positions: progress, completed: progress.filter((item) => item.voted).length, total: progress.length };
   }
 
   async getResults(electionId?: string): Promise<{candidateId: string, count: number}[]> {
@@ -1039,11 +1081,23 @@ export class MockDB implements IDatabaseService {
     return Object.entries(counts).map(([candidateId, count]) => ({ candidateId, count }));
   }
 
-  async getCandidateVoteCount(candidateId: string, electionId?: string): Promise<number> {
+  async getMyCandidateVoteCount(studentMatricNo: string, electionId?: string): Promise<number | null> {
       await delay(200);
       const targetElectionId = electionId || DEFAULT_ELECTION_ID;
+      const normalizedMatric = studentMatricNo.trim().toLowerCase();
+      const isApprovedAspirant = this.getItems<Aspirant>(ASPIRANTS_KEY).some((aspirant) =>
+        (aspirant.electionId || DEFAULT_ELECTION_ID) === targetElectionId &&
+        aspirant.status === ApprovalStatus.APPROVED &&
+        aspirant.matricNo.trim().toLowerCase() === normalizedMatric
+      );
+      if (!isApprovedAspirant) return null;
+      const candidate = this.getItems<Candidate>(CANDIDATES_KEY).find((entry) =>
+        (entry.electionId || DEFAULT_ELECTION_ID) === targetElectionId &&
+        entry.matricNo.trim().toLowerCase() === normalizedMatric
+      );
+      if (!candidate) return null;
       const votes = this.getItems<Vote>(VOTES_KEY).filter(v => (v.electionId || DEFAULT_ELECTION_ID) === targetElectionId);
-      return votes.filter(v => v.candidateId === candidateId).length;
+      return votes.filter(v => v.candidateId === candidate.id).length;
   }
 
   async getAuditLogs(adminId: string, electionId?: string): Promise<AuditLog[]> {
@@ -1137,15 +1191,6 @@ export class SupabaseDB implements IDatabaseService {
   }
 
   public subscribe(event: string, callback: Listener): () => void {
-    if (event === 'vote_update') {
-      const channel = supabase
-        .channel('public:votes')
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'votes' }, (payload) => {
-          callback(payload.new);
-        })
-        .subscribe();
-      return () => { supabase.removeChannel(channel); };
-    }
     if (event === 'user_update') {
       const channel = supabase
         .channel('public:users')
@@ -1365,15 +1410,14 @@ export class SupabaseDB implements IDatabaseService {
   }
 
   async deleteElection(adminId: string, electionId: string): Promise<void> {
-    const { count, error: countErr } = await supabase
-      .from('votes')
-      .select('id', { count: 'exact', head: true })
-      .eq('election_id', electionId);
+    const { data: hasVotes, error: voteCheckError } = await supabase.rpc('admin_election_has_votes', {
+      p_election_id: electionId
+    });
 
-    if (countErr) {
-      throw new Error(`Failed to verify vote records before deletion: ${countErr.message}`);
+    if (voteCheckError || typeof hasVotes !== 'boolean') {
+      throw new Error(`Failed to verify vote records before deletion: ${voteCheckError?.message || 'Vote check returned no result.'}`);
     }
-    if (count && count > 0) {
+    if (hasVotes) {
       throw new Error("Cannot delete election containing vote records. Please archive the election instead to preserve the permanent audit trail.");
     }
     if (electionId === DEFAULT_ELECTION_ID) {
@@ -1418,7 +1462,7 @@ export class SupabaseDB implements IDatabaseService {
       isVotingEnabled: Boolean(e.is_voting_enabled),
       eligibleLevels: e.eligible_levels || ['All'],
       eligibleDepartments: e.eligible_departments || ['All'],
-      aspirantRegistrationOpen: e.aspirant_registration_open !== false,
+      aspirantRegistrationOpen: e.aspirant_registration_open === true,
       aspirantFeeRequired: e.aspirant_fee_required !== false,
       minCgpaRequirement: e.min_cgpa_requirement || '2.50',
       allowConcurrentLive: Boolean(e.allow_concurrent_live),
@@ -1617,13 +1661,17 @@ export class SupabaseDB implements IDatabaseService {
 
   async removePosition(adminId: string, name: string, electionId?: string): Promise<void> {
     const targetId = electionId || DEFAULT_ELECTION_ID;
-    const [{ count: candCount }, { count: aspCount }, { count: voteCount }] = await Promise.all([
+    const [candidateCheck, aspirantCheck, voteCheck] = await Promise.all([
       supabase.from('candidates').select('id', { count: 'exact', head: true }).eq('election_id', targetId).eq('position', name),
       supabase.from('aspirants').select('id', { count: 'exact', head: true }).eq('election_id', targetId).eq('position', name),
-      supabase.from('votes').select('id', { count: 'exact', head: true }).eq('election_id', targetId).eq('position', name)
+      supabase.rpc('admin_position_has_votes', { p_election_id: targetId, p_position: name })
     ]);
 
-    if ((candCount || 0) > 0 || (aspCount || 0) > 0 || (voteCount || 0) > 0) {
+    if (candidateCheck.error || aspirantCheck.error || voteCheck.error || typeof voteCheck.data !== 'boolean') {
+      throw new Error(`Failed to verify whether position "${name}" can be removed: ${candidateCheck.error?.message || aspirantCheck.error?.message || voteCheck.error?.message || 'Vote check returned no result.'}`);
+    }
+
+    if ((candidateCheck.count || 0) > 0 || (aspirantCheck.count || 0) > 0 || voteCheck.data) {
       throw new Error(`Cannot remove position "${name}" because candidates, aspirants, or votes already reference it in this election.`);
     }
 
@@ -1670,55 +1718,43 @@ export class SupabaseDB implements IDatabaseService {
     if (!identifier || !password) {
       throw new Error('Matric number/email and password are required.');
     }
-
-    let authEmail = identifier;
-    if (!identifier.includes('@')) {
-      const { data: resolution, error: resErr } = await supabase.rpc('resolve_login_identifier', {
-        p_identifier: identifier
-      });
-      if (resErr) {
-        throw new Error(`Authentication lookup failed: ${resErr.message}`);
-      }
-      if (!resolution || resolution.status === 'not_found') {
-        throw new Error('Invalid credentials.');
-      }
-      if (resolution.status === 'legacy_unlinked') {
-        throw new Error('LEGACY_ACCOUNT_UNLINKED: This account predates email authentication. Please use "Claim Legacy Account" below to link your email and set a secure password.');
-      }
-      authEmail = resolution.email;
-    }
-
-    const { data: authData, error: authErr } = await supabase.auth.signInWithPassword({
-      email: authEmail,
-      password
+    const { data, error } = await supabase.functions.invoke('student-login', {
+      body: { action: 'login', identifier, password }
     });
-
-    if (authErr || !authData.user) {
-      throw new Error(authErr?.message || 'Invalid credentials.');
-    }
-
-    const { data: userRow, error: profileErr } = await supabase
-      .from('users')
-      .select('id, auth_user_id, full_name, matric_no, email, department, level, role, status, id_card_url, rejection_reason, created_at')
-      .eq('auth_user_id', authData.user.id)
-      .maybeSingle();
-
-    if (profileErr || !userRow) {
-      await supabase.auth.signOut();
-      throw new Error(profileErr?.message || 'Authenticated account has no linked NACOS profile. Contact an administrator.');
-    }
-
-    const mapped = this.mapUser(userRow, authData.user.app_metadata);
-
-    if (mapped.role === UserRole.STUDENT && mapped.status !== ApprovalStatus.APPROVED) {
-      await supabase.auth.signOut();
-      if (mapped.status === ApprovalStatus.REJECTED) {
-        throw new Error(`Registration rejected: ${mapped.rejectionReason || 'Contact ELCOM'}`);
+    if (error || !data?.access_token || !data?.refresh_token) {
+      if (error instanceof FunctionsHttpError && error.context instanceof Response) {
+        let serverError: string | undefined;
+        try {
+          const responseBody: unknown = await error.context.clone().json();
+          if (
+            responseBody !== null &&
+            typeof responseBody === 'object' &&
+            'error' in responseBody &&
+            typeof responseBody.error === 'string' &&
+            responseBody.error.trim()
+          ) {
+            serverError = responseBody.error;
+          }
+        } catch {
+          // Preserve the existing fallback below when the body is unreadable or invalid JSON.
+        }
+        if (serverError) throw new Error(serverError);
       }
-      throw new Error('Account pending admin approval. You will be able to sign in once approved.');
+      throw new Error(data?.error || error?.message || 'Invalid email/matric number or password.');
     }
 
-    return mapped;
+    const { error: sessionError } = await supabase.auth.setSession({
+      access_token: data.access_token,
+      refresh_token: data.refresh_token
+    });
+    if (sessionError) throw new Error(`Unable to establish your secure session: ${sessionError.message}`);
+
+    const user = await this.getCurrentSessionUser();
+    if (!user) {
+      await supabase.auth.signOut();
+      throw new Error('Authenticated account has no NACOS profile or registration request. Contact an administrator.');
+    }
+    return user;
   }
 
   async requestPasswordReset(identifierOrEmail: string): Promise<{ message: string }> {
@@ -1727,40 +1763,18 @@ export class SupabaseDB implements IDatabaseService {
       throw new Error('Please enter your email address or matric number.');
     }
 
-    let email = identifier;
-    if (!identifier.includes('@')) {
-      const { data: resolution, error: resErr } = await supabase.rpc('resolve_login_identifier', {
-        p_identifier: identifier
-      });
-      if (resErr) {
-        throw new Error(`Could not look up account: ${resErr.message}`);
-      }
-      if (!resolution || resolution.status === 'not_found') {
-        throw new Error('No account found with that matric number.');
-      }
-      if (resolution.status === 'legacy_unlinked') {
-        throw new Error('This legacy account does not have a verified email yet. Use "Claim Legacy Account" or contact an administrator.');
-      }
-      email = resolution.email;
-    }
-
-    const { error } = await supabase.auth.resetPasswordForEmail(email, {
-      redirectTo: 'https://nacos-2025-2026.online/#/reset-password'
+    const { data, error } = await supabase.functions.invoke('student-login', {
+      body: { action: 'reset', identifier }
     });
-    if (error) {
-      throw new Error(`Password reset failed: ${error.message}`);
-    }
-    return { message: 'If a matching verified account exists, a password reset link has been sent to its email address.' };
+    if (error) throw new Error(`Password reset failed: ${error.message}`);
+    return { message: data?.message || 'If an account matches the details provided, password reset instructions will be sent to its registered email address.' };
   }
 
   async completePasswordReset(newPassword: string): Promise<void> {
     if (!newPassword || newPassword.length < 8) {
       throw new Error('New password must be at least 8 characters long.');
     }
-    const { error } = await supabase.auth.updateUser({ password: newPassword });
-    if (error) {
-      throw new Error(`Unable to update password: ${error.message}`);
-    }
+    await updatePasswordWithAuth(supabase.auth, newPassword);
   }
 
   async claimLegacyAccount(matricNo: string, legacyPassword: string, email: string, newPassword: string): Promise<{ message: string }> {
@@ -1814,26 +1828,16 @@ export class SupabaseDB implements IDatabaseService {
   async getCurrentSessionUser(): Promise<User | null> {
     const { data: { session }, error: sessErr } = await supabase.auth.getSession();
     if (sessErr || !session?.user) return null;
-
-    const { data: userRow, error: profileErr } = await supabase
-      .from('users')
-      .select('id, auth_user_id, full_name, matric_no, email, department, level, role, status, id_card_url, rejection_reason, created_at')
-      .eq('auth_user_id', session.user.id)
-      .maybeSingle();
-
-    if (profileErr || !userRow) return null;
-    const mapped = this.mapUser(userRow, session.user.app_metadata);
-    if (mapped.role === UserRole.STUDENT && mapped.status !== ApprovalStatus.APPROVED) {
-      return null;
-    }
-    return mapped;
+    const { data: profile, error } = await supabase.rpc('get_my_registration_status');
+    if (error || !profile) return null;
+    return this.mapUser(profile, session.user.app_metadata);
   }
 
   async logout(): Promise<void> {
     await supabase.auth.signOut();
   }
 
-  async register(data: Omit<User, 'id' | 'role' | 'status' | 'createdAt'>): Promise<User> {
+  async register(data: Omit<User, 'id' | 'role' | 'status' | 'createdAt'> & { idCardFile?: File }): Promise<User> {
     const cleanEmail = (data.email || '').trim().toLowerCase();
     const cleanMatric = data.matricNo.trim();
     if (!cleanEmail || !cleanEmail.includes('@')) {
@@ -1849,8 +1853,11 @@ export class SupabaseDB implements IDatabaseService {
       options: {
         emailRedirectTo: 'https://nacos-2025-2026.online/#/login',
         data: {
+          nacos_registration: true,
           full_name: data.fullName.trim(),
-          matric_no: cleanMatric
+          matric_no: cleanMatric,
+          department: data.department,
+          level: data.level || 'ND I'
         }
       }
     });
@@ -1859,61 +1866,84 @@ export class SupabaseDB implements IDatabaseService {
       throw new Error(signUpErr?.message || 'Registration failed during authentication account creation.');
     }
 
-    const { data: registeredProfile, error: rpcErr } = await supabase.rpc('register_student_profile', {
-      p_auth_user_id: signUpData.user.id,
-      p_full_name: data.fullName.trim(),
-      p_matric_no: cleanMatric,
-      p_email: cleanEmail,
-      p_department: data.department,
-      p_level: data.level || 'ND I',
-      p_id_card_url: data.idCardUrl || ''
-    });
-
-    if (rpcErr || !registeredProfile) {
-      await supabase.auth.signOut();
-      throw new Error(rpcErr?.message || 'Failed to save student registration profile.');
-    }
-
-    // Do not auto-login unapproved student
     if (signUpData.session) {
       await supabase.auth.signOut();
     }
+    return {
+      id: signUpData.user.id,
+      authUserId: signUpData.user.id,
+      fullName: data.fullName.trim(),
+      matricNo: cleanMatric,
+      email: cleanEmail,
+      department: data.department,
+      level: data.level || 'ND I',
+      role: UserRole.STUDENT,
+      status: ApprovalStatus.PENDING,
+      passwordHash: '',
+      idCardUrl: undefined,
+      createdAt: Date.now()
+    };
+  }
 
-    return this.mapUser(registeredProfile);
+  async uploadStudentIdCard(file: File): Promise<void> {
+    if (!(file instanceof File) || file.size < 1 || file.size > 5 * 1024 * 1024) {
+      throw new Error('Choose a valid JPG, PNG, or WebP image no larger than 5 MB.');
+    }
+    const { data: { user }, error: userError } = await supabase.auth.getUser();
+    if (userError || !user) throw new Error('Sign in to your confirmed student account before uploading.');
+    const form = new FormData();
+    form.append('file', file);
+    const { data, error } = await supabase.functions.invoke('upload-student-id-card', { body: form });
+    if (error || !data?.path) throw new Error(data?.error || error?.message || 'Could not securely upload the ID card.');
   }
 
   async getPendingUsers(): Promise<User[]> {
-    const { data, error } = await supabase
-      .from('users')
-      .select('id, auth_user_id, full_name, matric_no, email, department, level, role, status, id_card_url, rejection_reason, created_at')
-      .eq('status', ApprovalStatus.PENDING);
-    if (error) throw new Error(error.message);
-    return (data || []).map((u: any) => this.mapUser(u));
+    const [{ data: requests, error: requestError }, { data: legacyUsers, error: usersError }] = await Promise.all([
+      supabase.from('student_registration_requests')
+        .select('id, auth_user_id, full_name, matric_no, email, department, level, id_card_path, status, rejection_reason, created_at')
+        .eq('status', ApprovalStatus.PENDING),
+      supabase.from('users')
+        .select('id, auth_user_id, full_name, matric_no, email, department, level, role, status, id_card_url, rejection_reason, created_at')
+        .eq('status', ApprovalStatus.PENDING)
+        .eq('role', UserRole.STUDENT)
+    ]);
+    if (requestError) throw new Error(requestError.message);
+    if (usersError && !legacyUsers) console.warn('Could not load legacy pending student profiles:', usersError.message);
+    const requestUsers = await Promise.all((requests || []).map(async (request: any) => {
+      let idCardUrl = request.id_card_path;
+      if (idCardUrl) {
+        const { data: signed } = await supabase.storage.from('student-id-cards').createSignedUrl(idCardUrl, 3600);
+        if (signed?.signedUrl) idCardUrl = signed.signedUrl;
+      }
+      return this.mapUser({ ...request, id: `request:${request.id}`, role: UserRole.STUDENT, id_card_url: idCardUrl });
+    }));
+    return [...requestUsers, ...(legacyUsers || []).map((user: any) => this.mapUser(user))];
   }
 
   async processRegistration(adminId: string, userId: string, approved: boolean, reason?: string): Promise<void> {
-    const status = approved ? ApprovalStatus.APPROVED : ApprovalStatus.REJECTED;
-    const { error: updErr } = await supabase
-      .from('users')
-      .update({ status, rejection_reason: approved ? null : (reason || null) })
-      .eq('id', userId);
-    if (updErr) throw new Error(updErr.message);
-
-    const { data: user } = await supabase
-      .from('users')
-      .select('id, matric_no, email')
-      .eq('id', userId)
-      .maybeSingle();
-
-    if (user) {
-       await sendEmail(user.email || 'student', approved ? 'Approved' : 'Rejected', 'Status update');
-       await this.logAudit(adminId, UserRole.ADMIN, approved ? 'approve_user' : 'reject_user', `User ${user.matric_no}`, userId);
+    if (!userId.startsWith('request:')) {
+      throw new Error(
+        'This is a legacy student profile, not a new registration request. ' +
+        'Use the legacy account-claim and verification workflow; do not approve it through the new registration queue.'
+      );
     }
+    const rpc = approved ? 'approve_student_registration' : 'reject_student_registration';
+    const requestId = userId.slice('request:'.length);
+    const args = approved
+      ? { p_request_id: requestId }
+      : { p_request_id: requestId, p_reason: reason?.trim() || 'Registration could not be verified.' };
+    const { error } = await supabase.rpc(rpc, args);
+    if (error) throw new Error(error.message);
+    await this.logAudit(adminId, UserRole.ADMIN, approved ? 'approve_user' : 'reject_user', `Processed registration request ${userId}`, userId);
   }
 
   // --- ASPIRANT METHODS (Supabase) ---
   async registerAspirant(data: Omit<Aspirant, 'id' | 'status' | 'createdAt' | 'paymentStatus'>, electionId?: string): Promise<Aspirant> {
     const targetId = electionId || DEFAULT_ELECTION_ID;
+    const election = await this.getElection(targetId);
+    if (!isAspirantRegistrationAvailable(election)) {
+      throw new Error('Aspirant registration is only available for scheduled or live elections currently accepting applications.');
+    }
     const { data: inserted, error } = await supabase.rpc('register_aspirant_application', {
       p_auth_user_id: null,
       p_full_name: data.fullName,
@@ -1948,38 +1978,24 @@ export class SupabaseDB implements IDatabaseService {
       if (!election) {
         throw new Error('Selected election could not be found.');
       }
-      if (election.aspirantRegistrationOpen === false || election.status === 'closed' || election.status === 'archived') {
-        throw new Error(`Aspirant registration is closed for "${election.title}".`);
+      if (!isAspirantRegistrationAvailable(election)) {
+        throw new Error('Aspirant registration is only available for scheduled or live elections currently accepting applications.');
       }
 
-      const registeredUser = await this.register({
-          fullName: data.fullName,
-          matricNo: data.matricNo,
-          email: data.email,
-          department: data.department,
-          level: data.level,
-          passwordHash: data.passwordHash,
-          idCardUrl: data.idCardUrl
-      });
-
-      const { error } = await supabase.rpc('register_aspirant_application', {
-        p_auth_user_id: registeredUser.authUserId || null,
-        p_full_name: data.fullName.trim(),
-        p_matric_no: data.matricNo.trim(),
-        p_department: data.department,
-        p_level: data.level,
-        p_position: data.position,
-        p_cgpa: data.cgpa,
-        p_manifesto: data.manifesto,
-        p_passport_url: data.passportUrl,
-        p_result_url: data.resultUrl,
-        p_address: data.address,
-        p_phone: data.phone,
-        p_election_id: targetId
-      });
-      if (error) {
-        throw new Error(error.message);
-      }
+      await this.registerAspirant({
+        fullName: data.fullName.trim(),
+        matricNo: data.matricNo.trim(),
+        department: data.department,
+        level: data.level,
+        position: data.position,
+        cgpa: data.cgpa,
+        manifesto: data.manifesto,
+        passportUrl: data.passportUrl,
+        resultUrl: data.resultUrl,
+        address: data.address,
+        phone: data.phone,
+        electionId: targetId
+      }, targetId);
   }
 
   async getAspirants(electionId?: string): Promise<Aspirant[]> {
@@ -1995,6 +2011,21 @@ export class SupabaseDB implements IDatabaseService {
       }
       const mapped = (data || []).map((a: any) => this.mapAspirant(a));
       logPerfMetrics('getAspirants', performance.now() - t0, mapped);
+      return mapped;
+  }
+
+  async getMyAspirants(matricNo: string): Promise<Aspirant[]> {
+      const t0 = performance.now();
+      const { data, error } = await supabase
+        .from('aspirants')
+        .select('*')
+        .eq('matric_no', matricNo);
+      if (error) {
+        logPerfMetrics('getMyAspirants', performance.now() - t0, []);
+        throw new Error(`Failed to load your aspirant applications: ${error.message}`);
+      }
+      const mapped = (data || []).map((aspirant: any) => this.mapAspirant(aspirant));
+      logPerfMetrics('getMyAspirants', performance.now() - t0, mapped);
       return mapped;
   }
 
@@ -2269,7 +2300,7 @@ export class SupabaseDB implements IDatabaseService {
 
     if (error) {
       logPerfMetrics('getMyVotes', performance.now() - t0, []);
-      return [];
+      throw new Error(`Could not verify your existing votes: ${error.message}`);
     }
     const mapped = (data || []).map((v: any) => ({
       id: v.id,
@@ -2279,8 +2310,25 @@ export class SupabaseDB implements IDatabaseService {
       electionId: v.election_id || targetId,
       timestamp: Number(v.timestamp)
     }));
-    logPerfMetrics('getMyVotes', performance.now() - t0, mapped);
-    return mapped;
+    const studentVotes = getStudentElectionVotes(mapped, studentId, targetId);
+    logPerfMetrics('getMyVotes', performance.now() - t0, studentVotes);
+    return studentVotes;
+  }
+
+  async getMyElectionEligibility(_user: User, electionId: string): Promise<{ eligible: boolean; reason?: string }> {
+    const { data, error } = await supabase.rpc('get_my_election_eligibility', { p_election_id: electionId });
+    if (error || !data) throw new Error(error?.message || 'Could not verify election eligibility.');
+    return { eligible: data.eligible === true, reason: data.reason };
+  }
+
+  async getMyVotingProgress(_studentId: string, electionId: string): Promise<{ positions: { position: string; voted: boolean }[]; completed: number; total: number }> {
+    const { data, error } = await supabase.rpc('get_my_voting_progress', { p_election_id: electionId });
+    if (error || !data) throw new Error(error?.message || 'Could not load voting progress.');
+    return {
+      positions: Array.isArray(data.positions) ? data.positions.map((entry: any) => ({ position: String(entry.position), voted: entry.voted === true })) : [],
+      completed: Number(data.completed) || 0,
+      total: Number(data.total) || 0
+    };
   }
 
   async getResults(electionId?: string): Promise<{candidateId: string, count: number}[]> {
@@ -2303,13 +2351,19 @@ export class SupabaseDB implements IDatabaseService {
     throw new Error(rpcErr?.message || 'Failed to retrieve election results.');
   }
 
-  async getCandidateVoteCount(candidateId: string, electionId?: string): Promise<number> {
+  async getMyCandidateVoteCount(_studentMatricNo: string, electionId?: string): Promise<number | null> {
       const t0 = performance.now();
       const targetId = electionId || DEFAULT_ELECTION_ID;
-      const results = await this.getResults(targetId);
-      const match = results.find(r => r.candidateId === candidateId);
-      const count = match ? match.count : 0;
-      logPerfMetrics('getCandidateVoteCount', performance.now() - t0, count);
+      const { data, error } = await supabase.rpc('get_my_candidate_performance', {
+        p_election_id: targetId
+      });
+      if (error) throw new Error(error.message || 'Failed to retrieve your candidate performance.');
+      if (data === null) return null;
+      const count = Number(data);
+      if (!Number.isSafeInteger(count) || count < 0) {
+        throw new Error('Candidate performance returned an invalid vote count.');
+      }
+      logPerfMetrics('getMyCandidateVoteCount (rpc)', performance.now() - t0, count);
       return count;
   }
 
@@ -2377,7 +2431,7 @@ export class SupabaseDB implements IDatabaseService {
     const resolvedRole = appMetadata?.role === 'admin' ? UserRole.ADMIN : (u.role as UserRole);
     return {
       id: u.id,
-      authUserId: u.auth_user_id,
+      authUserId: u.auth_user_id || u.id,
       fullName: u.full_name,
       matricNo: u.matric_no,
       email: u.email,
@@ -2388,7 +2442,7 @@ export class SupabaseDB implements IDatabaseService {
       passwordHash: '',
       idCardUrl: u.id_card_url,
       rejectionReason: u.rejection_reason,
-      createdAt: Number(u.created_at)
+      createdAt: typeof u.created_at === 'string' ? new Date(u.created_at).getTime() : Number(u.created_at || Date.now())
     };
   }
 

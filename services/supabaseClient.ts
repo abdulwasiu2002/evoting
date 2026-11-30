@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { clearPasswordRecoverySession, getPasswordRecoveryRouteForEvent, recordPasswordRecoverySession } from './passwordRecovery';
 
 // Helper to find env var with various prefixes (Vite, CRA, Next.js)
 const getEnv = (key: string) => {
@@ -92,3 +93,14 @@ if (!isSupabaseConfigured()) {
 }
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey);
+
+// Subscribe immediately after client creation so a fast auth URL initialization cannot
+// emit PASSWORD_RECOVERY before the React tree mounts.
+supabase.auth.onAuthStateChange((event, session) => {
+  const recoveryRoute = getPasswordRecoveryRouteForEvent(event, session);
+  if (recoveryRoute && session?.user?.id) {
+    recordPasswordRecoverySession(session.user.id);
+  } else if (event === 'SIGNED_IN' || event === 'SIGNED_OUT') {
+    clearPasswordRecoverySession();
+  }
+});

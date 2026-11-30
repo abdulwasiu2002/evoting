@@ -1,7 +1,7 @@
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { 
-  User, Candidate, AuditLog, Vote, ElectionSettings, Position, Aspirant, 
+  User, Candidate, AuditLog, ElectionSettings, Position, Aspirant,
   PaymentStatus, OutgoingExecutive, ExecutiveStatus, Election, ElectionStatus, 
   DEFAULT_ELECTION_ID 
 } from '../types';
@@ -12,6 +12,8 @@ import {
   Award, ShieldCheck, Users, ExternalLink, Plus, Check, Search, Filter, Clock, Play, Power
 } from 'lucide-react';
 import { db } from '../services/mockDb';
+import { createNonOverlappingPoller } from '../services/nonOverlappingPoller';
+import { buildElectionReportModel, type ElectionReportModel } from '../services/electionReporting';
 import { sessionService } from '../services/sessionService';
 import { Button } from '../components/Button';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
@@ -40,6 +42,12 @@ export const AdminDashboard: React.FC = () => {
   const [executiveForm, setExecutiveForm] = useState<Partial<OutgoingExecutive>>({});
   const [executivePhotoPreview, setExecutivePhotoPreview] = useState<string | null>(null);
   const [results, setResults] = useState<any[]>([]);
+  const [resultsElectionId, setResultsElectionId] = useState<string | null>(null);
+  const [resultsRefreshError, setResultsRefreshError] = useState<string | null>(null);
+  const [lastResultsRefreshAt, setLastResultsRefreshAt] = useState<Date | null>(null);
+  const resultsRefreshInFlight = useRef(false);
+  const [isRefreshingResults, setIsRefreshingResults] = useState(false);
+  const [reportModel, setReportModel] = useState<ElectionReportModel | null>(null);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [positions, setPositions] = useState<Position[]>([]);
   const [departments, setDepartments] = useState<string[]>([]);
@@ -55,9 +63,6 @@ export const AdminDashboard: React.FC = () => {
   // UI Safety
   const [processingId, setProcessingId] = useState<string | null>(null);
   
-  // Real-time Activity Feed State
-  const [liveActivity, setLiveActivity] = useState<{id: string, message: string, time: string}[]>([]);
-
   // Candidate Management State
   const [isCandidateModalOpen, setIsCandidateModalOpen] = useState(false);
   const [isEditingCandidate, setIsEditingCandidate] = useState(false);
@@ -299,36 +304,54 @@ export const AdminDashboard: React.FC = () => {
   };
 
   const fetchResults = async (electionId = selectedElectionId) => {
-    const currentCandidates = await (db.getVotingCandidates ? db.getVotingCandidates(electionId) : db.getCandidates(electionId));
-    setCandidates(currentCandidates);
-    const res = await db.getResults(electionId);
-    
-    // Merge votes with candidate names for chart
-    const chartData = currentCandidates.map(c => {
+    try {
+      const [currentCandidates, res, election, electionPositions, stats, breakdown] = await Promise.all([
+        db.getVotingCandidates ? db.getVotingCandidates(electionId) : db.getCandidates(electionId),
+        db.getResults(electionId),
+        db.getElection(electionId),
+        db.getPositions(electionId),
+        db.getElectionStats(electionId),
+        db.getVoterBreakdown(electionId),
+      ]);
+      const chartData = currentCandidates.map(c => {
         const votes = res.find(r => r.candidateId === c.id);
-        return {
-            name: c.name,
-            position: c.position,
-            votes: votes ? votes.count : 0
-        };
-    });
-    setResults(chartData);
-    return chartData;
+        return { id: c.id, name: c.name, position: c.position, votes: votes ? votes.count : 0 };
+      });
+
+      // Commit the aggregate view only after every RPC/read succeeded.
+      setCandidates(currentCandidates);
+      setResults(chartData);
+      setResultsElectionId(electionId);
+      setReportModel(election ? buildElectionReportModel(election, electionPositions, currentCandidates, res, stats) : null);
+      setElectionStats(stats);
+      setVoterBreakdown(breakdown);
+      setResultsRefreshError(null);
+      setLastResultsRefreshAt(new Date());
+      return true;
+    } catch (error) {
+      console.error('Unable to refresh administrator election aggregates.', error);
+      setResultsRefreshError(resultsElectionId === electionId
+        ? 'Results could not be refreshed. The last successfully loaded results are still shown.'
+        : 'Results could not be verified. Vote totals are unavailable until a successful refresh.');
+      return false;
+    }
+  };
+
+  const refreshAggregateData = async (electionId = selectedElectionId) => {
+    if (!electionId || resultsRefreshInFlight.current) return false;
+    resultsRefreshInFlight.current = true;
+    setIsRefreshingResults(true);
+    try {
+      return await fetchResults(electionId);
+    } finally {
+      resultsRefreshInFlight.current = false;
+      setIsRefreshingResults(false);
+    }
   };
 
   const fetchDepartmentStats = async (electionId = selectedElectionId) => {
       const stats = await db.getDepartmentStats(electionId);
       setDepartmentStats(stats);
-  }
-
-  const fetchVoterBreakdown = async (electionId = selectedElectionId) => {
-      const breakdown = await db.getVoterBreakdown(electionId);
-      setVoterBreakdown(breakdown);
-  }
-
-  const fetchElectionStats = async (electionId = selectedElectionId) => {
-      const stats = await db.getElectionStats(electionId);
-      setElectionStats(stats);
   }
 
   const fetchAudit = async (electionId = selectedElectionId) => {
@@ -367,30 +390,8 @@ export const AdminDashboard: React.FC = () => {
         fetchAspirants();
     }
     
-    if (activeTab === 'results') {
-      fetchResults();
-      const unsubscribe = db.connectToLiveUpdates('vote_update', (data: Vote | null) => {
-        fetchResults(); 
-        const time = new Date().toLocaleTimeString();
-        let message = "Vote count updated";
-        if (data && data.position) {
-            message = `New vote cast for ${data.position}`;
-        } else if (data === null) {
-            message = "Incoming vote detected (synced)";
-        }
-        setLiveActivity(prev => [
-            { id: Date.now().toString() + Math.random(), message, time }, 
-            ...prev
-        ].slice(1, 16)); 
-      });
-      return unsubscribe;
-    }
-
     if (activeTab === 'analytics') {
-        fetchResults();
         fetchDepartmentStats(selectedElectionId);
-        fetchVoterBreakdown(selectedElectionId);
-        fetchElectionStats(selectedElectionId);
         fetchAudit(selectedElectionId); 
     }
 
@@ -418,6 +419,20 @@ export const AdminDashboard: React.FC = () => {
     }
 
   }, [activeTab, selectedElectionId]);
+
+  useEffect(() => {
+    if (!selectedElectionId || (activeTab !== 'results' && activeTab !== 'analytics')) return;
+    if (selectedElection?.status !== 'live') {
+      void refreshAggregateData(selectedElectionId);
+      return;
+    }
+    const poller = createNonOverlappingPoller(
+      () => refreshAggregateData(selectedElectionId),
+      15_000,
+    );
+    poller.start();
+    return () => poller.stop();
+  }, [activeTab, selectedElectionId, selectedElection?.status]);
 
   const fetchExecutives = async () => {
       const execs = await db.getOutgoingExecutives();
@@ -674,394 +689,89 @@ export const AdminDashboard: React.FC = () => {
   }
 
   const generatePDFReport = async () => {
+    if (!selectedElectionId) return;
     setIsGeneratingReport(true);
     try {
-        // Fetch fresh up-to-date data
-        const [freshResults, freshCandidates, freshPositions, freshDeptStats, freshSettings, freshDepts, freshBreakdown, freshStats] = await Promise.all([
-             db.getResults(selectedElectionId),
-             db.getCandidates(selectedElectionId),
-             db.getPositions(selectedElectionId),
-             db.getDepartmentStats(selectedElectionId),
-             db.getElectionSettings(selectedElectionId),
-             db.getDepartments(),
-             db.getVoterBreakdown(selectedElectionId),
-             db.getElectionStats(selectedElectionId)
-        ]);
-
-        const doc = new jsPDF();
-        const pageWidth = doc.internal.pageSize.getWidth();
-        
-        // Merge candidates with their votes
-        const candidatesWithVotes = freshCandidates.map(c => {
-            const v = freshResults.find(r => r.candidateId === c.id);
-            return {
-                ...c,
-                votes: v ? v.count : 0
-            };
-        });
-
-        const currentTotalVotes = freshStats.totalVotesCast;
-        const currentTotalRegistered = freshStats.totalApproved;
-        const currentRejected = freshStats.totalRejected;
-        const currentPending = freshStats.totalPending;
-        const currentDistinctVoters = freshStats.distinctVoters;
-        
-        const turnoutPercentage = currentTotalRegistered > 0 
-            ? Math.round((currentDistinctVoters / currentTotalRegistered) * 100) 
-            : 0;
-
-        // Position names to evaluate
-        const positionNames: string[] = [];
-        freshPositions.forEach(p => {
-            if (!positionNames.some(pn => pn.toLowerCase() === p.name.toLowerCase())) {
-                positionNames.push(p.name);
-            }
-        });
-        freshCandidates.forEach(c => {
-            if (!positionNames.some(pn => pn.toLowerCase() === c.position.toLowerCase())) {
-                positionNames.push(c.position);
-            }
-        });
-
-        // Determine Winners for each position
-        const winnersList: {
-            position: string;
-            winnerName: string;
-            department: string;
-            matricNo: string;
-            votes: string;
-            status: string;
-            isUnopposed: boolean;
-            isTie: boolean;
-        }[] = [];
-
-        positionNames.forEach(posName => {
-            const posCandidates = candidatesWithVotes.filter(
-                c => c.position.trim().toLowerCase() === posName.trim().toLowerCase()
-            );
-
-            if (posCandidates.length === 0) {
-                winnersList.push({
-                    position: posName,
-                    winnerName: "No Candidate Registered",
-                    department: "-",
-                    matricNo: "-",
-                    votes: "-",
-                    status: "Vacant (No Contestant)",
-                    isUnopposed: false,
-                    isTie: false
-                });
-            } else if (posCandidates.length === 1) {
-                // Single candidate who contested for this position -> won the election
-                const singleCand = posCandidates[0];
-                winnersList.push({
-                    position: posName,
-                    winnerName: singleCand.name,
-                    department: singleCand.department || 'N/A',
-                    matricNo: singleCand.matricNo || 'N/A',
-                    votes: `${singleCand.votes} votes`,
-                    status: "Elected Winner (Unopposed)",
-                    isUnopposed: true,
-                    isTie: false
-                });
-            } else {
-                // Multiple candidates contested -> determine highest vote getter
-                posCandidates.sort((a, b) => b.votes - a.votes);
-                const totalPosVotes = posCandidates.reduce((sum, c) => sum + c.votes, 0);
-                const highestVotes = posCandidates[0].votes;
-                const topCandidates = posCandidates.filter(c => c.votes === highestVotes);
-
-                if (topCandidates.length === 1) {
-                    const winner = topCandidates[0];
-                    const percentage = totalPosVotes > 0 ? Math.round((winner.votes / totalPosVotes) * 100) : 0;
-                    winnersList.push({
-                        position: posName,
-                        winnerName: winner.name,
-                        department: winner.department || 'N/A',
-                        matricNo: winner.matricNo || 'N/A',
-                        votes: `${winner.votes} votes (${percentage}%)`,
-                        status: "Declared Winner (Highest Votes)",
-                        isUnopposed: false,
-                        isTie: false
-                    });
-                } else {
-                    // Tie between top candidates
-                    const names = topCandidates.map(c => c.name).join(" / ");
-                    winnersList.push({
-                        position: posName,
-                        winnerName: names,
-                        department: "Multiple",
-                        matricNo: "-",
-                        votes: `${highestVotes} votes each`,
-                        status: "Tie (Equal Votes for 1st)",
-                        isUnopposed: false,
-                        isTie: true
-                    });
-                }
-            }
-        });
-
-        // --- PDF HEADER (Green Banner) ---
-        doc.setFillColor(4, 120, 87); // Emerald-700 (#047857)
-        doc.rect(0, 0, pageWidth, 42, 'F');
-        
-        doc.setFontSize(16);
-        doc.setTextColor(255, 255, 255);
-        doc.setFont("helvetica", "bold");
-        doc.text("NIGERIA ASSOCIATION OF COMPUTING STUDENTS (NACOS)", pageWidth / 2, 16, { align: 'center' });
-        
-        doc.setFontSize(12);
-        doc.setFont("helvetica", "bold");
-        doc.text("OFFICIAL ELECTION REPORT & DECLARATION OF WINNERS", pageWidth / 2, 26, { align: 'center' });
-        
-        doc.setFontSize(9);
-        doc.setFont("helvetica", "normal");
-        doc.text(`Generated on: ${new Date().toLocaleString()}  |  System Status: ${freshSettings.isVotingEnabled ? 'Active Voting' : 'Election Concluded'}`, pageWidth / 2, 35, { align: 'center' });
-
-        // --- EXECUTIVE SUMMARY SECTION ---
-        doc.setTextColor(30, 41, 59);
-        doc.setFontSize(12);
-        doc.setFont("helvetica", "bold");
-        doc.text("1. ELECTION EXECUTIVE SUMMARY", 14, 52);
-
-        // Summary Card Box
-        doc.setDrawColor(226, 232, 240);
-        doc.setFillColor(248, 250, 252);
-        doc.roundedRect(14, 56, pageWidth - 28, 26, 3, 3, 'FD');
-
-        doc.setFontSize(9.5);
-        doc.setFont("helvetica", "normal");
-        doc.setTextColor(51, 65, 85);
-        
-        const sumY = 64;
-        doc.text(`• Total Approved/Registered Voters: ${currentTotalRegistered}`, 20, sumY);
-        doc.text(`• Rejected Voters: ${currentRejected}`, 20, sumY + 6);
-        doc.text(`• Pending Voters: ${currentPending}`, 20, sumY + 12);
-        
-        doc.text(`• Distinct Approved Voters Who Voted: ${currentDistinctVoters}`, 110, sumY);
-        doc.text(`• Total Votes Cast (All Positions): ${currentTotalVotes}`, 110, sumY + 6);
-        doc.text(`• Overall Voter Turnout: ${turnoutPercentage}%`, 110, sumY + 12);
-        
-        doc.text(`• Total Positions Contested: ${positionNames.length}`, 20, sumY + 22);
-        doc.text(`• Total Candidates: ${freshCandidates.length}`, 20, sumY + 28);
-        doc.text(`• Election State: ${freshSettings.isVotingEnabled ? 'Voting In Progress' : 'Concluded & Certified'}`, 110, sumY + 22);
-
-        // --- SECTION 2: OFFICIAL WINNERS TABLE ---
-        doc.setFontSize(12);
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(4, 120, 87);
-        doc.text("2. OFFICIAL ELECTION WINNERS (ELECTED CANDIDATES)", 14, 102);
-
-        doc.setFontSize(8.5);
-        doc.setFont("helvetica", "italic");
-        doc.setTextColor(100, 116, 139);
-        doc.text("Official declaration of winning candidates. Contested winners and single-candidate (unopposed) winners are indicated.", 14, 107);
-
-        const winnersTableRows = winnersList.map((w, index) => [
-            index + 1,
-            w.position,
-            w.winnerName,
-            w.department,
-            w.votes,
-            w.status
-        ]);
-
-        autoTable(doc, {
-            startY: 111,
-            head: [["#", "Position", "Elected Candidate", "Department", "Votes Won", "Electoral Status"]],
-            body: winnersTableRows,
-            theme: 'grid',
-            headStyles: { 
-                fillColor: [4, 120, 87], 
-                textColor: [255, 255, 255], 
-                fontStyle: 'bold',
-                fontSize: 9,
-                halign: 'left'
-            },
-            bodyStyles: {
-                fontSize: 8.5,
-                textColor: [30, 41, 59]
-            },
-            columnStyles: {
-                0: { cellWidth: 10, halign: 'center' },
-                1: { cellWidth: 38, fontStyle: 'bold' },
-                2: { cellWidth: 42, fontStyle: 'bold' },
-                3: { cellWidth: 30 },
-                4: { cellWidth: 28, halign: 'center' },
-                5: { cellWidth: 36, fontStyle: 'bold' }
-            },
-            didParseCell: (data) => {
-                if (data.section === 'body') {
-                    const statusText = data.row.raw[5] as string;
-                    if (statusText?.includes('Winner') || statusText?.includes('Elected')) {
-                        data.cell.styles.fillColor = [240, 253, 244]; // Light emerald tint for winners
-                    } else if (statusText?.includes('Tie')) {
-                        data.cell.styles.fillColor = [254, 243, 199]; // Light amber for tie
-                    }
-                }
-            }
-        });
-
-        // --- SECTION 3: DETAILED CANDIDATES BREAKDOWN TABLE ---
-        const detailedStartY = (doc as any).lastAutoTable.finalY + 14;
-        
-        doc.setFontSize(12);
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(30, 41, 59);
-        doc.text("3. DETAILED RESULTS BREAKDOWN (ALL CANDIDATES)", 14, detailedStartY);
-
-        const allCandidatesRows: any[] = [];
-        positionNames.forEach(posName => {
-            const posCandidates = candidatesWithVotes.filter(
-                c => c.position.trim().toLowerCase() === posName.trim().toLowerCase()
-            );
-            posCandidates.sort((a, b) => b.votes - a.votes);
-            const totalPosVotes = posCandidates.reduce((sum, c) => sum + c.votes, 0);
-            const maxVotes = posCandidates.length > 0 ? posCandidates[0].votes : 0;
-
-            posCandidates.forEach((c) => {
-                const pct = totalPosVotes > 0 ? `${((c.votes / totalPosVotes) * 100).toFixed(1)}%` : '0.0%';
-                let resultBadge = "Contestant";
-                if (posCandidates.length === 1) {
-                    resultBadge = "WINNER (Unopposed)";
-                } else if (c.votes === maxVotes && maxVotes > 0) {
-                    const topCount = posCandidates.filter(tc => tc.votes === maxVotes).length;
-                    resultBadge = topCount > 1 ? "TIED WINNER" : "WINNER";
-                } else {
-                    resultBadge = "Runner-up";
-                }
-
-                allCandidatesRows.push([
-                    posName,
-                    c.name,
-                    c.matricNo || 'N/A',
-                    c.department || 'N/A',
-                    c.votes,
-                    pct,
-                    resultBadge
-                ]);
-            });
-        });
-
-        autoTable(doc, {
-            startY: detailedStartY + 5,
-            head: [["Position", "Candidate Name", "Matric No.", "Department", "Votes", "Vote %", "Outcome"]],
-            body: allCandidatesRows,
-            theme: 'striped',
-            headStyles: { 
-                fillColor: [75, 85, 99], 
-                textColor: [255, 255, 255], 
-                fontStyle: 'bold',
-                fontSize: 8.5
-            },
-            bodyStyles: {
-                fontSize: 8,
-                textColor: [30, 41, 59]
-            },
-            columnStyles: {
-                0: { cellWidth: 35 },
-                1: { cellWidth: 38, fontStyle: 'bold' },
-                2: { cellWidth: 26 },
-                3: { cellWidth: 26 },
-                4: { cellWidth: 16, halign: 'center' },
-                5: { cellWidth: 18, halign: 'center' },
-                6: { cellWidth: 25, fontStyle: 'bold' }
-            },
-            didParseCell: (data) => {
-                if (data.section === 'body' && data.column.index === 6) {
-                    const val = data.cell.raw as string;
-                    if (val?.includes('WINNER')) {
-                        data.cell.styles.textColor = [4, 120, 87];
-                    }
-                }
-            }
-        });
-
-        // --- SECTION 4: DEPARTMENT BREAKDOWN TABLE ---
-        const deptStartY = (doc as any).lastAutoTable.finalY + 14;
-
-        // Check if new page is needed for department table & signatures
-        if (deptStartY > 220) {
-            doc.addPage();
-            doc.setFontSize(12);
-            doc.setFont("helvetica", "bold");
-            doc.setTextColor(30, 41, 59);
-            doc.text("4. VOTER REGISTRATION BY DEPARTMENT", 14, 20);
-        } else {
-            doc.setFontSize(12);
-            doc.setFont("helvetica", "bold");
-            doc.setTextColor(30, 41, 59);
-            doc.text("4. VOTER REGISTRATION BY DEPARTMENT", 14, deptStartY);
+      const [election, tallies, reportCandidates, reportPositions, stats] = await Promise.all([
+        db.getElection(selectedElectionId), db.getResults(selectedElectionId), db.getCandidates(selectedElectionId),
+        db.getPositions(selectedElectionId), db.getElectionStats(selectedElectionId),
+      ]);
+      if (!election) throw new Error('The selected election could not be loaded.');
+      const model = buildElectionReportModel(election, reportPositions, reportCandidates, tallies, stats);
+      if (model.kind === 'draft') throw new Error('Reports are available after an election is scheduled.');
+      const doc = new jsPDF();
+      const width = doc.internal.pageSize.getWidth();
+      let y = 46;
+      doc.setFillColor(4, 120, 87); doc.rect(0, 0, width, 36, 'F');
+      doc.setTextColor(255, 255, 255); doc.setFont('helvetica', 'bold'); doc.setFontSize(13);
+      doc.text('NIGERIA ASSOCIATION OF COMPUTING STUDENTS (NACOS)', width / 2, 13, { align: 'center' });
+      doc.setFontSize(11); doc.text(model.title, width / 2, 24, { align: 'center', maxWidth: width - 24 });
+      doc.setFont('helvetica', 'normal'); doc.setFontSize(8);
+      doc.text('Generated ' + new Date().toLocaleString() + ' | ' + election.title, width / 2, 32, { align: 'center', maxWidth: width - 24 });
+      doc.setTextColor(30, 41, 59); doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.text('Election details', 14, y); y += 6;
+      doc.setFont('helvetica', 'normal'); doc.setFontSize(9);
+      [
+        'Title: ' + election.title, 'Academic session: ' + (election.academicSession || election.session || 'Not specified'),
+        'Status: ' + election.status.toUpperCase(), 'Start date: ' + (election.startDate || 'Not specified'),
+        'End date: ' + (election.endDate || 'Not specified'), 'Eligible levels: ' + ((election.eligibleLevels || []).join(', ') || 'All'),
+        'Eligible departments: ' + ((election.eligibleDepartments || []).join(', ') || 'All'),
+      ].forEach(line => { doc.text(line, 14, y); y += 5; });
+      if (model.kind === 'schedule') {
+        doc.setFont('helvetica', 'italic'); doc.text('Schedule and eligibility information only. No votes or winners are declared for scheduled elections.', 14, y + 3, { maxWidth: width - 28 }); y += 11;
+      } else {
+        y += 3; doc.setFont('helvetica', 'bold');
+        doc.text(model.kind === 'interim' ? 'INTERIM RESULTS — VOTING PROGRESS' : model.kind === 'official' ? 'FINAL ELECTION SUMMARY' : 'HISTORICAL RESULTS SUMMARY', 14, y); y += 5;
+        autoTable(doc, { startY: y, body: [
+          ['Approved voters', String(stats.totalApproved), 'Rejected voters', String(stats.totalRejected)],
+          ['Pending voters', String(stats.totalPending), 'Total votes cast', String(stats.totalVotesCast)],
+          ['Distinct approved voters who voted', String(stats.distinctVoters), 'Voter turnout', model.turnoutPercentage.toFixed(1) + '%'],
+        ], theme: 'grid', styles: { fontSize: 8, cellPadding: 2 }, columnStyles: { 0: { fontStyle: 'bold' }, 2: { fontStyle: 'bold' } } });
+        y = (doc as any).lastAutoTable.finalY + 7;
+        if (model.kind === 'interim') {
+          doc.setFont('helvetica', 'normal'); doc.setFontSize(8);
+          doc.text('Progress: ' + model.positionsWithVotes + ' of ' + model.positions.length + ' positions have recorded votes.', 14, y); y += 7;
         }
-
-        const deptRows = freshDeptStats.map(d => [
-            d.name, 
-            d.count, 
-            currentTotalRegistered > 0 ? `${((d.count / currentTotalRegistered) * 100).toFixed(1)}%` : '0%'
-        ]);
-        
-        autoTable(doc, {
-            startY: deptStartY > 220 ? 25 : deptStartY + 5,
-            head: [["Department Name", "Registered Voters", "Share %"]],
-            body: deptRows,
-            theme: 'grid',
-            headStyles: { fillColor: [71, 85, 105], fontSize: 8.5 },
-            bodyStyles: { fontSize: 8 }
-        });
-
-        // --- OFFICIAL CERTIFICATION / SIGN-OFF BLOCK ---
-        const signStartY = (doc as any).lastAutoTable.finalY + 16;
-        const finalSignY = signStartY > 240 ? (doc.addPage(), 30) : signStartY;
-
-        doc.setFontSize(10);
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(30, 41, 59);
-        doc.text("OFFICIAL CERTIFICATION & ENDORSEMENT", 14, finalSignY);
-
-        doc.setFontSize(8);
-        doc.setFont("helvetica", "normal");
-        doc.setTextColor(71, 85, 105);
-        doc.text("We hereby certify that the results and winners declared herein are true and accurate as recorded by the NACOS Electronic Voting System.", 14, finalSignY + 6);
-
-        const sigLineY = finalSignY + 26;
-        
-        // Chairman signature line
-        doc.setDrawColor(148, 163, 184);
-        doc.setLineWidth(0.5);
-        doc.line(14, sigLineY, 80, sigLineY);
-        doc.setFontSize(8);
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(30, 41, 59);
-        doc.text("ELCOM Chairman", 14, sigLineY + 5);
-        doc.setFont("helvetica", "normal");
-        doc.text("Signature & Date", 14, sigLineY + 9);
-
-        // Staff Adviser signature line
-        doc.line(110, sigLineY, 180, sigLineY);
-        doc.setFont("helvetica", "bold");
-        doc.text("Staff Adviser / Electoral Patron", 110, sigLineY + 5);
-        doc.setFont("helvetica", "normal");
-        doc.text("Signature & Date", 110, sigLineY + 9);
-
-        // Page Numbers on all pages
-        const totalPageCount = (doc as any).internal.getNumberOfPages();
-        for(let i = 1; i <= totalPageCount; i++) {
-            doc.setPage(i);
-            doc.setFontSize(8);
-            doc.setTextColor(148, 163, 184);
-            doc.text(`Page ${i} of ${totalPageCount} - NACOS E-Voting System Official Report`, pageWidth / 2, doc.internal.pageSize.getHeight() - 10, { align: 'center' });
-        }
-        
-        doc.save("NACOS_Official_Election_Report_Winners.pdf");
+      }
+      model.positions.forEach((position, index) => {
+        if (y > 245) { doc.addPage(); y = 18; }
+        doc.setFont('helvetica', 'bold'); doc.setFontSize(10);
+        let sectionTitle = (index + 1) + '. ' + position.name;
+        if (model.kind === 'interim') sectionTitle += ' — ' + position.progress;
+        if (model.kind === 'official') sectionTitle += ' — ' + position.outcome + (position.totalVotes === 0 ? ' (No votes recorded)' : '');
+        if (model.kind === 'historical') sectionTitle += ' — Historical: ' + position.outcome;
+        doc.text(sectionTitle, 14, y); y += 3;
+        const isSchedule = model.kind === 'schedule';
+        const rows = position.candidates.length ? position.candidates.map(candidate => isSchedule
+          ? [candidate.name, candidate.department || '—', candidate.level || '—', candidate.cgpa || '—', 'Contestant']
+          : [candidate.name, candidate.department || '—', candidate.level || '—', candidate.votes, candidate.voteShare.toFixed(1) + '%', candidate.outcome])
+          : [['No candidate registered', '—', '—', ...(isSchedule ? ['—', 'Vacant'] : [0, '0%', 'Vacant'])]];
+        const header = isSchedule ? [['Candidate', 'Department', 'Level', 'CGPA', 'Eligibility']]
+          : [['Candidate', 'Department', 'Level', 'Votes', 'Vote share', model.kind === 'interim' ? 'Interim standing' : model.kind === 'official' ? 'Final outcome' : 'Historical outcome']];
+        autoTable(doc, { startY: y, head: header, body: rows, theme: 'grid', styles: { fontSize: 7.5, cellPadding: 2 }, headStyles: { fillColor: [4, 120, 87] }, margin: { left: 14, right: 14 } });
+        y = (doc as any).lastAutoTable.finalY + 7;
+      });
+      if (model.kind === 'official') {
+        if (y > 225) { doc.addPage(); y = 25; }
+        doc.setFont('helvetica', 'bold'); doc.setFontSize(10); doc.text('AUTHORISED CERTIFICATION', 14, y);
+        doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.text('The authorised election officials may certify these final results.', 14, y + 6);
+        const signatureY = y + 25; doc.line(14, signatureY, 82, signatureY); doc.line(112, signatureY, width - 14, signatureY);
+        doc.text('ELCOM Chair — Signature & date', 14, signatureY + 5); doc.text('Staff Adviser — Signature & date', 112, signatureY + 5);
+      } else if (model.kind === 'historical') {
+        if (y > 270) { doc.addPage(); y = 20; }
+        doc.setFont('helvetica', 'italic'); doc.setFontSize(8);
+        doc.text('Historical information from the archived election record. This report does not create a new official declaration.', 14, y, { maxWidth: width - 28 });
+      }
+      doc.save('NACOS_' + election.status + '_election_report.pdf');
     } catch (error: any) {
-        console.error(error);
-        alert(`Failed to generate report: ${error.message}`);
-    } finally {
-        setIsGeneratingReport(false);
-    }
+      console.error(error); alert('Failed to generate report: ' + error.message);
+    } finally { setIsGeneratingReport(false); }
   };
 
   const exportExcelCSV = () => {
+    if (!selectedElectionId || resultsElectionId !== selectedElectionId) {
+      setResultsRefreshError('Results for the selected election are not available to export until a refresh succeeds.');
+      return;
+    }
     let csvContent = "data:text/csv;charset=utf-8,";
     csvContent += "Candidate,Position,Votes\n";
     results.forEach(row => {
@@ -1075,10 +785,11 @@ export const AdminDashboard: React.FC = () => {
     link.click();
   };
 
-  const totalVotes = electionStats.totalVotesCast;
-  const totalRegistered = electionStats.totalApproved;
-  const totalRejected = electionStats.totalRejected;
-  const distinctVotersCount = electionStats.distinctVoters;
+  const hasCurrentElectionAggregates = resultsElectionId === selectedElectionId;
+  const totalVotes = hasCurrentElectionAggregates ? electionStats.totalVotesCast : null;
+  const totalRegistered = hasCurrentElectionAggregates ? electionStats.totalApproved : null;
+  const totalRejected = hasCurrentElectionAggregates ? electionStats.totalRejected : null;
+  const distinctVotersCount = hasCurrentElectionAggregates ? electionStats.distinctVoters : null;
   
   const pendingAspirants = aspirants.filter(a => a.status === 'pending');
   const approvedAspirants = aspirants.filter(a => a.status === 'approved');
@@ -1246,6 +957,16 @@ export const AdminDashboard: React.FC = () => {
       {/* ANALYTICS TAB */}
       {activeTab === 'analytics' && (
           <div className="space-y-8 animate-fade-in-up">
+              {resultsRefreshError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{resultsRefreshError}</p>}
+              <div className="flex items-center justify-between gap-3">
+                  <p className="text-xs text-slate-500" role="status">
+                    {lastResultsRefreshAt && hasCurrentElectionAggregates ? `Aggregate results updated at ${lastResultsRefreshAt.toLocaleTimeString()}.` : 'Aggregate results have not loaded for this election yet.'}
+                    {selectedElection?.status === 'live' ? ' Automatic refresh runs every 15 seconds while this view is open.' : ''}
+                  </p>
+                  <Button variant="outline" onClick={() => void refreshAggregateData()} isLoading={isRefreshingResults} disabled={isRefreshingResults}>
+                    <RefreshCw className="w-4 h-4 mr-2" /> Refresh results
+                  </Button>
+              </div>
               <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
                   <div className="relative overflow-hidden bg-white p-6 rounded-2xl shadow-sm border border-slate-100 group hover:shadow-md transition-shadow">
                       <div className="absolute top-0 right-0 p-4 opacity-10 group-hover:opacity-20 transition-opacity">
@@ -1253,7 +974,7 @@ export const AdminDashboard: React.FC = () => {
                       </div>
                       <p className="text-sm text-slate-500 font-bold uppercase tracking-wider mb-1">Registered Voters</p>
                       <div className="flex items-baseline">
-                          <p className="text-4xl font-extrabold text-slate-800">{totalRegistered}</p>
+                          <p className="text-4xl font-extrabold text-slate-800">{totalRegistered ?? '—'}</p>
                           <span className="ml-2 text-sm font-medium text-green-600 bg-green-100 px-2 py-0.5 rounded-full">Active</span>
                       </div>
                       <div className="w-full bg-slate-100 h-1 mt-4 rounded-full overflow-hidden">
@@ -1267,7 +988,7 @@ export const AdminDashboard: React.FC = () => {
                       </div>
                       <p className="text-sm text-slate-500 font-bold uppercase tracking-wider mb-1">Rejected Voters</p>
                       <div className="flex items-baseline">
-                          <p className="text-4xl font-extrabold text-slate-800">{totalRejected}</p>
+                          <p className="text-4xl font-extrabold text-slate-800">{totalRejected ?? '—'}</p>
                           <span className="ml-2 text-sm font-medium text-red-600 bg-red-100 px-2 py-0.5 rounded-full">Inactive</span>
                       </div>
                       <div className="w-full bg-slate-100 h-1 mt-4 rounded-full overflow-hidden">
@@ -1281,11 +1002,11 @@ export const AdminDashboard: React.FC = () => {
                       </div>
                       <p className="text-sm text-slate-500 font-bold uppercase tracking-wider mb-1">Total Votes Cast</p>
                       <div className="flex items-baseline">
-                          <p className="text-4xl font-extrabold text-slate-800">{totalVotes}</p>
+                          <p className="text-4xl font-extrabold text-slate-800">{totalVotes ?? '—'}</p>
                           <span className="ml-2 text-sm font-medium text-emerald-600 bg-emerald-100 px-2 py-0.5 rounded-full">Live</span>
                       </div>
                       <div className="w-full bg-slate-100 h-1 mt-4 rounded-full overflow-hidden">
-                          <div className="bg-emerald-500 h-full rounded-full" style={{ width: `${totalRegistered > 0 ? (totalVotes / (totalRegistered * 3)) * 100 : 0}%` }}></div>
+                          <div className="bg-emerald-500 h-full rounded-full" style={{ width: `${totalRegistered && totalVotes !== null ? (totalVotes / (totalRegistered * 3)) * 100 : 0}%` }}></div>
                       </div>
                   </div>
 
@@ -1295,9 +1016,9 @@ export const AdminDashboard: React.FC = () => {
                       </div>
                       <p className="text-sm text-purple-200 font-bold uppercase tracking-wider mb-1">Voter Turnout</p>
                       <div className="flex items-baseline">
-                          <p className="text-4xl font-extrabold">{totalRegistered > 0 ? Math.round((distinctVotersCount / totalRegistered) * 100) : 0}%</p>
+                          <p className="text-4xl font-extrabold">{totalRegistered && distinctVotersCount !== null ? `${Math.round((distinctVotersCount / totalRegistered) * 100)}%` : '—'}</p>
                       </div>
-                      <p className="text-purple-200 text-xs mt-4">Engagement Rate ({distinctVotersCount} of {totalRegistered} voted)</p>
+                      <p className="text-purple-200 text-xs mt-4">Engagement Rate ({distinctVotersCount ?? '—'} of {totalRegistered ?? '—'} voted)</p>
                   </div>
               </div>
 
@@ -1319,7 +1040,7 @@ export const AdminDashboard: React.FC = () => {
                       </h3>
                       <div className="h-80 w-full">
                           <ResponsiveContainer width="100%" height="100%">
-                              <AreaChart data={results} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
+                          <AreaChart data={resultsElectionId === selectedElectionId ? results : []} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
                                   <defs>
                                       <linearGradient id="colorVotes" x1="0" y1="0" x2="0" y2="1">
                                           <stop offset="5%" stopColor="#10B981" stopOpacity={0.3}/>
@@ -1367,8 +1088,11 @@ export const AdminDashboard: React.FC = () => {
                   <div className="lg:col-span-2 bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
                       <h3 className="text-lg font-bold text-slate-800 mb-4 flex items-center">
                           <span className="w-2 h-6 bg-blue-500 rounded mr-3"></span>
-                          Audit Trail & Live Activity
+                          Audit Trail & Aggregate Results Updates
                       </h3>
+                      <p className="text-xs text-slate-500 mb-3" role="status">
+                        Aggregate election data refreshes automatically every 15 seconds while a live election is open on this dashboard.
+                      </p>
                       <div className="bg-slate-50 rounded-xl p-4 border border-slate-200 max-h-60 overflow-y-auto custom-scrollbar">
                           {logs.length === 0 ? (
                               <p className="text-slate-500 text-sm text-center py-4">No activity logs recorded yet.</p>
@@ -1907,13 +1631,27 @@ export const AdminDashboard: React.FC = () => {
         <div className="space-y-6 animate-fade-in-up">
           <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white p-4 rounded-xl shadow-sm border border-slate-100">
             <div>
-              <h3 className="text-lg font-bold text-slate-800">Live Election Results & Tally</h3>
-              <p className="text-sm text-slate-500">Real-time vote distribution across all contested positions.</p>
+              <h3 className="text-lg font-bold text-slate-800">{resultsElectionId === selectedElectionId ? reportModel?.title || 'Election Report' : 'Election Results'}</h3>
+              {resultsRefreshError && <p role="alert" className="text-sm text-red-700 mt-1">{resultsRefreshError}</p>}
+              {!resultsRefreshError && lastResultsRefreshAt && resultsElectionId === selectedElectionId && (
+                <p className="text-xs text-slate-500 mt-1" role="status">Aggregate results updated at {lastResultsRefreshAt.toLocaleTimeString()}.</p>
+              )}
+              <p className="text-sm text-slate-500">
+                {(resultsElectionId === selectedElectionId ? reportModel : null)?.kind === 'schedule' ? 'Election dates, positions, candidates and eligibility.'
+                  : (resultsElectionId === selectedElectionId ? reportModel : null)?.kind === 'interim' ? 'INTERIM RESULTS. No official winners are declared while voting is live.'
+                    : (resultsElectionId === selectedElectionId ? reportModel : null)?.kind === 'official' ? 'Final results and winner classifications for this closed election.'
+                      : (resultsElectionId === selectedElectionId ? reportModel : null)?.kind === 'draft' ? 'Draft elections do not have student or results reports.'
+                        : 'Archived results presented as historical information.'}
+              </p>
             </div>
             <div className="flex flex-col sm:flex-row gap-2 sm:gap-3 w-full sm:w-auto">
+              <Button variant="outline" onClick={() => void refreshAggregateData()} className="w-full sm:w-auto" isLoading={isRefreshingResults} disabled={isRefreshingResults}>
+                <RefreshCw className="w-4 h-4 mr-2" />
+                Refresh results
+              </Button>
               <Button onClick={generatePDFReport} className="bg-emerald-700 hover:bg-emerald-800 text-white w-full sm:w-auto" isLoading={isGeneratingReport}>
                 <svg className="w-4 h-4 mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
-                Download Winners Report (PDF)
+                {reportModel?.kind === 'draft' ? 'Reports unavailable for drafts' : reportModel?.kind === 'schedule' ? 'Election Schedule Report (PDF)' : reportModel?.kind === 'interim' ? 'Interim Progress Report (PDF)' : reportModel?.kind === 'official' ? 'Official Results Report (PDF)' : 'Historical Election Report (PDF)'}
               </Button>
               <Button variant="outline" onClick={exportExcelCSV} className="w-full sm:w-auto">
                 Export CSV
@@ -1928,42 +1666,49 @@ export const AdminDashboard: React.FC = () => {
                   <tr>
                     <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Position</th>
                     <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Candidate</th>
-                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Vote Count</th>
-                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Percentage</th>
+                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{reportModel?.kind === 'schedule' || reportModel?.kind === 'draft' ? 'Candidates' : 'Vote Count'}</th>
+                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{reportModel?.kind === 'schedule' || reportModel?.kind === 'draft' ? 'Eligibility' : 'Percentage'}</th>
                     <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
                   </tr>
                 </thead>
                 <tbody className="bg-white divide-y divide-gray-200">
-                  {results.map((row, idx) => {
-                      const samePos = results.filter(r => r.position === row.position);
+                  {(resultsElectionId === selectedElectionId ? results : []).map((row, idx) => {
+                      const samePos = results.filter(r => r.position.trim().toLocaleLowerCase() === row.position.trim().toLocaleLowerCase());
                       const totalForPos = samePos.reduce((acc, curr) => acc + curr.votes, 0);
                       const percent = totalForPos > 0 ? ((row.votes / totalForPos) * 100).toFixed(1) : '0.0';
-                      const maxVotes = Math.max(...samePos.map(r => r.votes));
-                      const isSingle = samePos.length === 1;
-                      const isWinner = (isSingle && row.votes >= 0) || (row.votes === maxVotes && maxVotes > 0);
+                      const candidateReport = reportModel?.positions.flatMap(position => position.candidates).find(candidate => candidate.id === row.id);
+                      const outcome = candidateReport?.outcome || 'Contestant';
+                      const isWinner = (outcome === 'Elected' || outcome === 'Unopposed') && reportModel?.kind !== 'schedule' && reportModel?.kind !== 'interim';
+                      const isSingle = outcome === 'Unopposed';
                       
                       return (
                         <tr key={idx} className={isWinner ? "bg-emerald-50/40" : ""}>
                             <td className="px-6 py-4 whitespace-nowrap text-sm font-bold text-gray-900">{row.position}</td>
                             <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-700 font-medium">{row.name}</td>
-                            <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 font-mono font-bold">{row.votes}</td>
+                            <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 font-mono font-bold">{reportModel?.kind === 'schedule' || reportModel?.kind === 'draft' ? 'Candidate' : row.votes}</td>
                             <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                              {reportModel?.kind === 'schedule' || reportModel?.kind === 'draft' ? 'Eligibility shown in schedule report' : (
                                 <div className="flex items-center">
                                     <span className="mr-2 w-12 text-right">{percent}%</span>
                                     <div className="w-24 bg-gray-200 rounded-full h-2.5">
                                         <div className="bg-emerald-600 h-2.5 rounded-full" style={{ width: `${percent}%` }}></div>
                                     </div>
                                 </div>
+                              )}
                             </td>
                             <td className="px-6 py-4 whitespace-nowrap text-sm">
                               {isSingle ? (
                                 <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                                  👑 Winner (Unopposed)
+                                  Unopposed
                                 </span>
                               ) : isWinner ? (
                                 <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                                  👑 Leading / Winner
+                                  Elected
                                 </span>
+                              ) : outcome === 'Tied' ? (
+                                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800 border border-amber-300">Tied</span>
+                              ) : outcome === 'Leading' ? (
+                                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-blue-100 text-blue-800 border border-blue-300">Leading (interim)</span>
                               ) : (
                                 <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-600">
                                   Contestant

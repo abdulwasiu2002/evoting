@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom';
 import { Button } from '../components/Button';
 import { db } from '../services/mockDb';
 import { Position, Election } from '../types';
+import { getAspirantRegistrationElections, isAspirantRegistrationAvailable } from '../services/aspirantRegistration';
 
 export const RegisterAspirant: React.FC = () => {
   const navigate = useNavigate();
@@ -45,18 +46,14 @@ export const RegisterAspirant: React.FC = () => {
     const fetchData = async () => {
       try {
         const [elList, d] = await Promise.all([db.getElections(), db.getDepartments()]);
-        setElections(elList);
+        const openElections = getAspirantRegistrationElections(elList);
+        setElections(openElections);
         setDepartments(d);
         if (d.length > 0) setFormData(prev => ({ ...prev, department: d[0] }));
 
-        const openElections = elList.filter(
-          (e) => e.aspirantRegistrationOpen !== false && e.status !== 'closed' && e.status !== 'archived'
-        );
         const active =
           openElections.find((e) => e.status === 'live') ||
           openElections.find((e) => e.status === 'scheduled') ||
-          openElections[0] ||
-          elList[0] ||
           null;
 
         if (active) {
@@ -148,11 +145,7 @@ export const RegisterAspirant: React.FC = () => {
   };
 
   const selectedElection = elections.find((e) => e.id === selectedElectionId) || null;
-  const registrationClosed =
-    !selectedElection ||
-    selectedElection.aspirantRegistrationOpen === false ||
-    selectedElection.status === 'closed' ||
-    selectedElection.status === 'archived';
+  const registrationClosed = !isAspirantRegistrationAvailable(selectedElection);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

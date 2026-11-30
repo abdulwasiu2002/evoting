@@ -9,7 +9,6 @@ export const Register: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
-  const [preview, setPreview] = useState<string | null>(null);
   const [departments, setDepartments] = useState<string[]>([]);
   
   const [showPassword, setShowPassword] = useState(false);
@@ -58,59 +57,6 @@ export const Register: React.FC = () => {
     fetchDepts();
   }, []);
 
-  const compressImage = (file: File): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.readAsDataURL(file);
-      reader.onload = (event) => {
-        const img = new Image();
-        img.src = event.target?.result as string;
-        img.onload = () => {
-          const canvas = document.createElement('canvas');
-          const MAX_WIDTH = 500;
-          const MAX_HEIGHT = 500;
-          let width = img.width;
-          let height = img.height;
-
-          if (width > height) {
-            if (width > MAX_WIDTH) {
-              height *= MAX_WIDTH / width;
-              width = MAX_WIDTH;
-            }
-          } else {
-            if (height > MAX_HEIGHT) {
-              width *= MAX_HEIGHT / height;
-              height = MAX_HEIGHT;
-            }
-          }
-
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          ctx?.drawImage(img, 0, 0, width, height);
-          
-          const dataUrl = canvas.toDataURL('image/jpeg', 0.5);
-          resolve(dataUrl);
-        };
-        img.onerror = (err) => reject(err);
-      };
-      reader.onerror = (err) => reject(err);
-    });
-  };
-
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      try {
-        const compressedDataUrl = await compressImage(file);
-        setPreview(compressedDataUrl);
-        setError(null);
-      } catch (err) {
-        setError("Failed to process image. Please try another file.");
-      }
-    }
-  };
-
   const handleClearData = () => {
       if (window.confirm("This will clear all local data to fix the storage error. Continue?")) {
           localStorage.clear();
@@ -135,11 +81,6 @@ export const Register: React.FC = () => {
       setError("Passwords do not match");
       return;
     }
-    if (!preview) {
-        setError("Please upload your student ID card");
-        return;
-    }
-
     setLoading(true);
     try {
       await db.register({
@@ -148,10 +89,9 @@ export const Register: React.FC = () => {
         email: formData.email.trim().toLowerCase(),
         department: formData.department,
         level: formData.level,
-        passwordHash: formData.password,
-        idCardUrl: preview 
+        passwordHash: formData.password
       });
-      setSuccessMessage('Registration submitted! Please check your email to confirm your address and wait for admin approval before logging in.');
+      setSuccessMessage('Registration created. Confirm your email, sign in, and upload your student ID card from the registration status page. Administrator review starts after the secure upload.');
     } catch (err: any) {
       console.error(err);
       if (err.message && (err.message.includes('quota') || err.name === 'QuotaExceededError')) {
@@ -317,40 +257,9 @@ export const Register: React.FC = () => {
             </div>
           </div>
 
-          <div>
-            <label className="block text-xs sm:text-sm font-medium text-gray-700 mb-1">Student ID Card (Image)</label>
-            <div className="mt-1 flex justify-center px-4 sm:px-6 pt-4 sm:pt-5 pb-5 sm:pb-6 border-2 border-gray-300 border-dashed rounded-lg relative hover:bg-gray-50 transition">
-              <div className="space-y-1 text-center">
-                {!preview ? (
-                   <>
-                    <svg className="mx-auto h-10 w-10 sm:h-12 sm:w-12 text-gray-400" stroke="currentColor" fill="none" viewBox="0 0 48 48" aria-hidden="true">
-                        <path d="M28 8H12a4 4 0 00-4 4v20m32-12v8m0 0v8a4 4 0 01-4 4H12a4 4 0 01-4-4v-4m32-4l-3.172-3.172a4 4 0 00-5.656 0L28 28M8 32l9.172-9.172a4 4 0 015.656 0L28 28m0 0l4 4m4-24h8m-4-4v8m-12 4h.02" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                    <div className="flex text-xs sm:text-sm text-gray-600 justify-center">
-                    <label className="relative cursor-pointer bg-white rounded-md font-medium text-emerald-600 hover:text-emerald-500 focus-within:outline-none focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-emerald-500">
-                        <span>Upload a file</span>
-                        <input type="file" className="sr-only" accept="image/*" onChange={handleFileChange} />
-                    </label>
-                    <p className="pl-1">or drag and drop</p>
-                    </div>
-                    <p className="text-[10px] sm:text-xs text-gray-500">PNG, JPG up to 5MB (Will be compressed)</p>
-                   </>
-                ) : (
-                    <div className="relative">
-                        <img src={preview} alt="ID Preview" className="mx-auto h-28 sm:h-32 object-contain" />
-                        <button 
-                            type="button"
-                            onClick={() => setPreview(null)}
-                            className="absolute -top-2 -right-2 bg-red-100 text-red-600 rounded-full p-1 hover:bg-red-200"
-                        >
-                            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
-                        </button>
-                        <p className="text-xs text-green-600 mt-2 font-medium">Image loaded & compressed</p>
-                    </div>
-                )}
-              </div>
-            </div>
-          </div>
+          <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
+            After confirming your email and signing in, you will upload your student ID card from your registration status page. This keeps the upload tied to your verified account.
+          </p>
 
           <div className="pt-4">
             <Button type="submit" className="w-full" isLoading={loading}>
@@ -380,8 +289,8 @@ export const Register: React.FC = () => {
             <li className="flex">
                 <div className="flex-shrink-0 h-7 w-7 sm:h-8 sm:w-8 rounded-full bg-emerald-200 text-emerald-700 flex items-center justify-center font-bold mr-3 sm:mr-4 text-xs sm:text-sm">2</div>
                 <div>
-                    <h4 className="text-base sm:text-lg font-medium text-emerald-900">Upload ID Card</h4>
-                    <p className="text-xs sm:text-sm text-emerald-700">A clear image of your student ID card is required for verification.</p>
+                    <h4 className="text-base sm:text-lg font-medium text-emerald-900">Confirm email and upload ID Card</h4>
+                    <p className="text-xs sm:text-sm text-emerald-700">Sign in after confirming your email, then upload a clear ID card image on your status page.</p>
                 </div>
             </li>
             <li className="flex">

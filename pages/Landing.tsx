@@ -5,6 +5,7 @@ import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContaine
 import { OutgoingExecutivesCarousel } from '../components/OutgoingExecutivesCarousel';
 import { db } from '../services/mockDb';
 import { Election } from '../types';
+import { getStudentVisibleElections } from '../services/aspirantRegistration';
 
 export const Landing: React.FC = () => {
   const navigate = useNavigate();
@@ -14,9 +15,13 @@ export const Landing: React.FC = () => {
   useEffect(() => {
     Promise.all([db.getActiveElection(), db.getElections()])
       .then(([active, all]) => {
-        setActiveElection(active);
-        if (!active) {
-          const nextScheduled = all.find((e) => e.status === 'scheduled') || null;
+        const visibleElections = getStudentVisibleElections(all);
+        const activeVisibleElection = active?.status === 'live'
+          ? active
+          : visibleElections.find((e) => e.status === 'live') || null;
+        setActiveElection(activeVisibleElection);
+        if (!activeVisibleElection) {
+          const nextScheduled = visibleElections.find((e) => e.status === 'scheduled') || null;
           setScheduledElection(nextScheduled);
         } else {
           setScheduledElection(null);

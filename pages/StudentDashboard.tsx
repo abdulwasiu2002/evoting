@@ -1,8 +1,11 @@
 
 import React, { useEffect, useState, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { User, Candidate, Position, Vote, ElectionSettings, Aspirant, PaymentStatus, Election } from '../types';
 import { db } from '../services/mockDb';
-import { analyzeManifesto } from '../services/geminiService';
+import { canSelectBallotPosition, getUnvotedSelections, hasVotedForPosition, loadStudentVoteState } from '../services/voteState';
+import { getStudentAspirantRegistrationElections, getStudentVisibleElections, isElectionVotingEnabled } from '../services/aspirantRegistration';
+import { ManifestoDisplay } from '../components/ManifestoDisplay';
 import { Button } from '../components/Button';
 import { jsPDF } from 'jspdf';
 
@@ -88,13 +91,21 @@ const loadImage = (url: string): Promise<string | null> => {
 };
 
 export const StudentDashboard: React.FC<Props> = ({ user }) => {
+  const navigate = useNavigate();
   const [elections, setElections] = useState<Election[]>([]);
   const [selectedElectionId, setSelectedElectionId] = useState<string>('');
   const [activeElection, setActiveElection] = useState<Election | null>(null);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [positions, setPositions] = useState<Position[]>([]);
   const [myVotes, setMyVotes] = useState<Vote[]>([]);
-  const [results, setResults] = useState<{candidateId: string, count: number}[]>([]);
+  const [voteStateLoading, setVoteStateLoading] = useState(true);
+  const [voteStateError, setVoteStateError] = useState<string | null>(null);
+  const [voteStateElectionId, setVoteStateElectionId] = useState('');
+  const [voteStateStudentId, setVoteStateStudentId] = useState('');
+  const [voteStateRetry, setVoteStateRetry] = useState(0);
+  const [serverEligibility, setServerEligibility] = useState<{ eligible: boolean; reason?: string } | null>(null);
+  const [serverProgress, setServerProgress] = useState<{ positions: { position: string; voted: boolean }[]; completed: number; total: number } | null>(null);
+  const [eligibilityLoading, setEligibilityLoading] = useState(false);
   const [myLiveVoteCount, setMyLiveVoteCount] = useState<number>(0);
   const [settings, setSettings] = useState<ElectionSettings | null>(null);
   const [candidatesLoading, setCandidatesLoading] = useState(true);
@@ -102,9 +113,11 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
   const [loading, setLoading] = useState(true);
   const [selectedCandidates, setSelectedCandidates] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
-  const [aiAnalysis, setAiAnalysis] = useState<Record<string, string>>({});
-  const [analyzingId, setAnalyzingId] = useState<string | null>(null);
   const [myAspirantProfile, setMyAspirantProfile] = useState<Aspirant | null>(null);
+  const [myAspirantApplications, setMyAspirantApplications] = useState<Aspirant[]>([]);
+  const [aspirantApplicationsLoading, setAspirantApplicationsLoading] = useState(true);
+  const [aspirantApplicationsError, setAspirantApplicationsError] = useState<string | null>(null);
+  const [aspirantApplicationsRetry, setAspirantApplicationsRetry] = useState(0);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [showSuccessModal, setShowSuccessModal] = useState(false);
@@ -117,11 +130,12 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
     db.getElections()
       .then((all) => {
         if (!isMounted) return;
-        setElections(all);
+        const studentVisibleElections = getStudentVisibleElections(all);
+        setElections(studentVisibleElections);
         const target =
-          all.find((e) => e.status === 'live') ||
-          all.find((e) => e.status === 'scheduled') ||
-          all[0] ||
+          studentVisibleElections.find((e) => e.status === 'live') ||
+          studentVisibleElections.find((e) => e.status === 'scheduled') ||
+          studentVisibleElections[0] ||
           null;
         if (target) {
           setSelectedElectionId(target.id);
@@ -146,6 +160,25 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
     };
   }, []);
 
+  useEffect(() => {
+    let isMounted = true;
+    setAspirantApplicationsLoading(true);
+    setAspirantApplicationsError(null);
+    db.getMyAspirants(user.matricNo)
+      .then((applications) => {
+        if (isMounted) setMyAspirantApplications(applications);
+      })
+      .catch((error) => {
+        console.error('Could not load student aspirant applications:', error);
+        if (isMounted) {
+          setMyAspirantApplications([]);
+          setAspirantApplicationsError('We could not verify your existing aspirant applications. Registration is hidden until you retry.');
+        }
+      })
+      .finally(() => { if (isMounted) setAspirantApplicationsLoading(false); });
+    return () => { isMounted = false; };
+  }, [user.matricNo, aspirantApplicationsRetry]);
+
   // Fetch election-scoped candidate ballot, settings, and student votes
   useEffect(() => {
     if (!selectedElectionId) return;
@@ -155,7 +188,21 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
     setSelectedCandidates({});
     setMyVotes([]);
     setMyAspirantProfile(null);
-    setResults([]);
+    setServerEligibility(null);
+    setServerProgress(null);
+    setEligibilityLoading(true);
+
+    db.getMyElectionEligibility(user, selectedElectionId)
+      .then((value) => { if (isMounted) setServerEligibility(value); })
+      .catch((error) => {
+        console.error('Election eligibility check failed:', error);
+        if (isMounted) setServerEligibility({ eligible: false, reason: 'Unable to verify your eligibility right now. Please try again.' });
+      })
+      .finally(() => { if (isMounted) setEligibilityLoading(false); });
+
+    db.getMyVotingProgress(user.id, selectedElectionId)
+      .then((value) => { if (isMounted) setServerProgress(value); })
+      .catch((error) => console.error('Voting progress load failed:', error));
 
     const targetElection = elections.find((e) => e.id === selectedElectionId) || null;
     setActiveElection(targetElection);
@@ -170,17 +217,6 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
         setCandidatesLoading(false);
         setLoading(false);
 
-        const normalizedUserMat = user.matricNo?.toLowerCase().trim();
-        const isCand = (cands as Candidate[]).some(
-          (c) => c.matricNo?.toLowerCase().trim() === normalizedUserMat
-        );
-        if (isCand) {
-          db.getResults(selectedElectionId)
-            .then((r) => {
-              if (isMounted) setResults(r);
-            })
-            .catch((e) => console.error('Error loading candidate results:', e));
-        }
       })
       .catch((err) => {
         console.error('Candidates load error:', err);
@@ -203,11 +239,28 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
       })
       .catch((e) => console.error('Election settings background load error:', e));
 
-    db.getMyVotes(user.id, selectedElectionId)
+    setVoteStateLoading(true);
+    setVoteStateError(null);
+    setVoteStateElectionId('');
+    setVoteStateStudentId('');
+    loadStudentVoteState((studentId, electionId) => db.getMyVotes(studentId, electionId), user.id, selectedElectionId)
       .then((v) => {
-        if (isMounted) setMyVotes(v);
+        if (isMounted) {
+          setMyVotes(v);
+          setVoteStateElectionId(selectedElectionId);
+          setVoteStateStudentId(user.id);
+        }
       })
-      .catch((e) => console.error('My votes background load error:', e));
+      .catch((error) => {
+        console.error('My votes load error:', error);
+        if (isMounted) {
+          setMyVotes([]);
+          setVoteStateError('Your vote status could not be verified. Please retry before selecting or submitting a vote.');
+        }
+      })
+      .finally(() => {
+        if (isMounted) setVoteStateLoading(false);
+      });
 
     if (db.getMyAspirantProfile) {
       db.getMyAspirantProfile(user.matricNo, selectedElectionId)
@@ -220,7 +273,15 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
     return () => {
       isMounted = false;
     };
-  }, [user.id, user.matricNo, selectedElectionId, elections]);
+  }, [user.id, user.matricNo, selectedElectionId, elections, voteStateRetry]);
+
+  const voteStateLoaded = Boolean(
+    selectedElectionId &&
+    voteStateElectionId === selectedElectionId &&
+    voteStateStudentId === user.id &&
+    !voteStateLoading &&
+    !voteStateError
+  );
 
   const normalizedUserMatric = user.matricNo?.toLowerCase().trim();
   const myCandidateProfile = candidates.find(
@@ -234,8 +295,8 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
     if (myCandidateProfile && selectedElectionId) {
       const fetchLiveCount = async () => {
         try {
-          const count = await db.getCandidateVoteCount(myCandidateProfile.id, selectedElectionId);
-          if (isMounted) setMyLiveVoteCount(count);
+          const count = await db.getMyCandidateVoteCount(user.matricNo, selectedElectionId);
+          if (isMounted) setMyLiveVoteCount(count ?? 0);
         } catch (e) {
           console.error('Live count error', e);
         }
@@ -250,20 +311,10 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
       isMounted = false;
       if (intervalId) clearInterval(intervalId);
     };
-  }, [myCandidateProfile?.id, selectedElectionId]);
-
-  const handleAnalyze = async (candidate: Candidate) => {
-    setAnalyzingId(candidate.id);
-    const result = await analyzeManifesto(candidate.name, candidate.manifesto);
-    setAiAnalysis((prev) => ({ ...prev, [candidate.id]: result }));
-    setAnalyzingId(null);
-  };
+  }, [myCandidateProfile?.id, selectedElectionId, user.matricNo]);
 
   const getPendingVotes = () => {
-    return Object.entries(selectedCandidates).filter(([position, candidateId]) => {
-      const hasVoted = myVotes.some((v) => v.position === position);
-      return !hasVoted && candidateId;
-    });
+    return getUnvotedSelections(selectedCandidates, myVotes, selectedElectionId, voteStateLoaded);
   };
 
   const getVoterEligibility = (): { eligible: boolean; reason?: string } => {
@@ -291,11 +342,11 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
     return { eligible: true };
   };
 
-  const eligibility = getVoterEligibility();
+  const eligibility = serverEligibility || getVoterEligibility();
 
   const isVotingOpen = () => {
-    if (!activeElection || !settings || !eligibility.eligible) return false;
-    if (activeElection.status !== 'live' || !activeElection.isVotingEnabled || !settings.isVotingEnabled) {
+    if (!activeElection || !settings || eligibilityLoading || !eligibility.eligible) return false;
+    if (!isElectionVotingEnabled(activeElection, settings)) {
       return false;
     }
     const now = new Date();
@@ -308,7 +359,7 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
   const getStatusMessage = () => {
     if (!activeElection) return 'No election is currently available.';
     if (!eligibility.eligible) return eligibility.reason || 'You are not eligible to vote in this election.';
-    if (activeElection.status !== 'live' || !activeElection.isVotingEnabled || !settings?.isVotingEnabled) {
+    if (!isElectionVotingEnabled(activeElection, settings)) {
       return `Election "${activeElection.title}" is currently ${activeElection.status.toUpperCase()} and not open for voting.`;
     }
     const now = new Date();
@@ -321,6 +372,10 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
   };
 
   const handleInitiateVote = () => {
+    if (!voteStateLoaded) {
+      setVoteStateError('Your vote status could not be verified. Please retry before submitting a vote.');
+      return;
+    }
     const votesToCast = getPendingVotes();
     if (votesToCast.length === 0) {
       alert("Please select at least one candidate to vote for.");
@@ -330,6 +385,11 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
   };
 
   const handleConfirmVote = async () => {
+    if (!voteStateLoaded) {
+      setVoteStateError('Your vote status could not be verified. Please retry before submitting a vote.');
+      setShowConfirmModal(false);
+      return;
+    }
     setShowConfirmModal(false);
     setSubmitting(true);
     const votesToCast = getPendingVotes();
@@ -349,14 +409,28 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
         if (successfulVotes.length > 0) {
              setMyVotes(prev => [...prev, ...successfulVotes]);
              setLastVoteReceipts(successfulVotes.map(v => v.id));
-             
-             const newResults = [...results];
-             successfulVotes.forEach(v => {
-                 const existing = newResults.find(r => r.candidateId === v.candidateId);
-                 if (existing) existing.count++;
-                 else newResults.push({ candidateId: v.candidateId, count: 1 });
-             });
-             setResults(newResults);
+
+             setVoteStateLoading(true);
+             setVoteStateElectionId('');
+             setVoteStateStudentId('');
+             try {
+               const refreshedVotes = await loadStudentVoteState(
+                 (studentId, electionId) => db.getMyVotes(studentId, electionId),
+                 user.id,
+                 selectedElectionId
+               );
+               setMyVotes(refreshedVotes);
+               setVoteStateElectionId(selectedElectionId);
+               setVoteStateStudentId(user.id);
+               setVoteStateError(null);
+               setVoteStateLoading(false);
+             } catch (error) {
+               console.error('My votes refresh after submission failed:', error);
+               setVoteStateElectionId('');
+               setVoteStateStudentId('');
+               setVoteStateError('Your vote was submitted, but vote status could not be refreshed. Retry verification before voting again.');
+               setVoteStateLoading(false);
+             }
 
              const remainingSelections = { ...selectedCandidates };
              votesToCast.forEach(([pos]) => {
@@ -564,6 +638,10 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
 
   const pendingCount = getPendingVotes().length;
   const votingOpen = isVotingOpen();
+  const ballotSelectionEnabled = votingOpen && canSelectBallotPosition(voteStateLoaded);
+  const aspirantRegistrationElections = aspirantApplicationsLoading || aspirantApplicationsError
+    ? []
+    : getStudentAspirantRegistrationElections(elections, myAspirantApplications);
 
   const aspirantPositionPrice = myAspirantProfile ? positions.find(p => p.name === myAspirantProfile.position)?.price || 0 : 0;
 
@@ -585,6 +663,26 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
         </div>
       )}
 
+      {voteStateError && (
+        <div className="bg-red-50 border border-red-200 text-red-800 p-4 rounded-lg flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" role="alert">
+          <p>{voteStateError}</p>
+          <Button size="sm" variant="outline" onClick={() => setVoteStateRetry((attempt) => attempt + 1)} disabled={voteStateLoading}>
+            {voteStateLoading ? 'Checking...' : 'Retry vote status'}
+          </Button>
+        </div>
+      )}
+      {aspirantApplicationsError && (
+        <div className="bg-amber-50 border border-amber-200 text-amber-900 p-4 rounded-lg flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" role="alert">
+          <p>{aspirantApplicationsError}</p>
+          <Button size="sm" variant="outline" onClick={() => setAspirantApplicationsRetry((attempt) => attempt + 1)} disabled={aspirantApplicationsLoading}>
+            {aspirantApplicationsLoading ? 'Checking...' : 'Retry applications check'}
+          </Button>
+        </div>
+      )}
+      {!voteStateError && voteStateLoading && (
+        <p className="text-sm text-gray-600" role="status">Verifying your existing votes before enabling the ballot...</p>
+      )}
+
       <div className="bg-white p-4 sm:p-6 rounded-lg shadow-sm border border-gray-200 flex flex-col sm:flex-row justify-between sm:items-center gap-3">
         <div>
             <h1 className="text-xl sm:text-2xl font-bold text-gray-900">Welcome, {user.fullName}</h1>
@@ -596,6 +694,33 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
             </span>
         </div>
       </div>
+
+      {aspirantRegistrationElections.length > 0 && (
+        <section className="bg-gradient-to-r from-emerald-50 via-white to-teal-50 border border-emerald-200 rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+          <div className="flex items-start gap-4">
+            <div className="shrink-0 rounded-xl bg-emerald-100 text-emerald-700 p-3" aria-hidden="true">
+              <svg className="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 3l2.2 4.45L19 8.15l-3.5 3.4.83 4.8L12 14.08 7.67 16.35l.83-4.8L5 8.15l4.8-.7L12 3z" />
+                <path strokeLinecap="round" strokeLinejoin="round" d="M7 20h10" />
+              </svg>
+            </div>
+            <div>
+              <h2 className="text-lg sm:text-xl font-bold text-slate-900">Aspirant Registration</h2>
+              <p className="mt-1 text-sm text-slate-600 max-w-2xl">
+                Apply for an executive position in an election that is currently accepting nominations.
+              </p>
+              <p className="mt-2 text-xs font-medium text-emerald-800">
+                {aspirantRegistrationElections.length === 1
+                  ? 'Registration is open for 1 election.'
+                  : `Registration is open for ${aspirantRegistrationElections.length} elections.`}
+              </p>
+            </div>
+          </div>
+          <Button onClick={() => navigate('/register-aspirant')} className="w-full md:w-auto shrink-0">
+            Apply as an Aspirant
+          </Button>
+        </section>
+      )}
 
       {/* ACTIVE ELECTION HEADER & SELECTOR BANNER */}
       <div className="bg-slate-900 text-white p-4 sm:p-5 rounded-2xl shadow-md border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -734,6 +859,7 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
                 </div>
                 <div className="ml-3">
                     <p className="text-sm text-yellow-700">{getStatusMessage()}</p>
+                    {serverProgress && <p className="mt-1 text-xs text-yellow-700">Voting progress: {serverProgress.completed} of {serverProgress.total} positions completed.</p>}
                 </div>
             </div>
           </div>
@@ -741,7 +867,10 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
 
       {groupedCandidates.map(group => {
         if (group.candidates.length === 0) return null;
-        const voteForPosition = myVotes.find(v => v.position === group.position);
+        const voteForPosition = myVotes.find(v =>
+          v.electionId === selectedElectionId && hasVotedForPosition([v], selectedElectionId, group.position)
+        );
+        const canSelectPosition = ballotSelectionEnabled && !voteForPosition;
         
         return (
           <div key={group.position} className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
@@ -767,9 +896,9 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
                     {group.candidates.map(candidate => (
                     <div 
                         key={candidate.id} 
-                        onClick={() => votingOpen && setSelectedCandidates(prev => ({ ...prev, [group.position]: candidate.id }))}
+                        onClick={() => canSelectPosition && setSelectedCandidates(prev => ({ ...prev, [group.position]: candidate.id }))}
                         className={`border rounded-lg p-4 flex flex-col relative transition-all ${
-                            votingOpen ? 'cursor-pointer' : 'cursor-not-allowed opacity-75'
+                            canSelectPosition ? 'cursor-pointer' : 'cursor-not-allowed opacity-75'
                         } ${
                             selectedCandidates[group.position] === candidate.id 
                             ? 'ring-2 ring-emerald-500 border-emerald-500 bg-emerald-50 shadow-md' 
@@ -790,21 +919,7 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
                         </div>
                         
                         <div className="mt-4 flex-1">
-                            <p className="text-sm text-gray-600 italic">"{candidate.manifesto}"</p>
-                            
-                            {aiAnalysis[candidate.id] ? (
-                                <div className="mt-3 p-2 bg-purple-50 text-purple-800 text-xs rounded border border-purple-100">
-                                    <strong>AI Summary:</strong> {aiAnalysis[candidate.id]}
-                                </div>
-                            ) : (
-                                <button 
-                                    onClick={(e) => { e.stopPropagation(); handleAnalyze(candidate); }}
-                                    className="mt-2 text-xs text-purple-600 hover:text-purple-800 underline flex items-center"
-                                    disabled={analyzingId === candidate.id}
-                                >
-                                    {analyzingId === candidate.id ? 'Analyzing...' : 'Ask AI to analyze manifesto ✨'}
-                                </button>
-                            )}
+                            <ManifestoDisplay manifesto={candidate.manifesto} />
                         </div>
 
                         <div className="mt-4 pt-4 border-t border-gray-100 pointer-events-none">
@@ -815,7 +930,7 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
                                     value={candidate.id}
                                     checked={selectedCandidates[group.position] === candidate.id}
                                     readOnly
-                                    disabled={!votingOpen}
+                                    disabled={!canSelectPosition}
                                     className="focus:ring-emerald-500 h-4 w-4 text-emerald-600 border-gray-300 disabled:text-gray-400"
                                 />
                                 <span className="text-sm font-medium text-gray-900">Select Candidate</span>
@@ -841,10 +956,10 @@ export const StudentDashboard: React.FC<Props> = ({ user }) => {
             </div>
             <Button 
                 onClick={handleInitiateVote} 
-                disabled={pendingCount === 0 || submitting || !votingOpen}
+                disabled={pendingCount === 0 || submitting || !votingOpen || !voteStateLoaded}
                 className="w-full sm:w-auto px-12 py-3 text-lg shadow-md font-semibold"
             >
-                {submitting ? 'Submitting...' : !votingOpen ? 'Voting Closed' : 'Cast Votes'}
+                {submitting ? 'Submitting...' : !voteStateLoaded ? (voteStateLoading ? 'Checking Vote Status...' : 'Vote Status Unavailable') : !votingOpen ? 'Voting Closed' : 'Cast Votes'}
             </Button>
         </div>
       </div>

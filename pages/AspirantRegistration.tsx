@@ -3,7 +3,13 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button } from '../components/Button';
 import { db } from '../services/mockDb';
-import { Election, User } from '../types';
+import { Election, Position, User } from '../types';
+import {
+  getStudentAspirantRegistrationElections,
+  getEligibleAspirantPositions,
+  hasAspirantApplicationForElection,
+  isAspirantRegistrationAvailable,
+} from '../services/aspirantRegistration';
 
 interface Props {
   user: User;
@@ -14,11 +20,12 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [electionsLoading, setElectionsLoading] = useState(true);
   
   // Data
   const [elections, setElections] = useState<Election[]>([]);
   const [selectedElectionId, setSelectedElectionId] = useState<string>('');
-  const [positions, setPositions] = useState<string[]>([]);
+  const [positions, setPositions] = useState<Position[]>([]);
 
   // Images
   const [passportPreview, setPassportPreview] = useState<string | null>(null);
@@ -33,36 +40,67 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
   });
 
   useEffect(() => {
+    let active = true;
     const fetchData = async () => {
+      setElectionsLoading(true);
       try {
-        const elList = await db.getElections();
-        setElections(elList);
-        const openEl = elList.find(
-          (e) => e.aspirantRegistrationOpen !== false && e.status !== 'closed' && e.status !== 'archived'
-        ) || elList[0];
-        if (openEl) {
-          setSelectedElectionId(openEl.id);
-          const p = await db.getPositions(openEl.id);
-          setPositions(p.map(pos => pos.name));
-          if (p.length > 0) setFormData(prev => ({ ...prev, position: p[0].name }));
+        const [allElections, applications] = await Promise.all([
+          db.getElections(),
+          db.getMyAspirants(user.matricNo),
+        ]);
+        if (!active) return;
+        const openElections = getStudentAspirantRegistrationElections(allElections, applications);
+        setElections(openElections);
+        const preferredElection = openElections.find((e) => e.status === 'live') || openElections[0] || null;
+        if (!preferredElection) {
+          setSelectedElectionId('');
+          setPositions([]);
+          return;
         }
-      } catch (e) {
-          console.error(e);
+
+        setSelectedElectionId(preferredElection.id);
+        const eligiblePositions = getEligibleAspirantPositions(
+          await db.getPositions(preferredElection.id),
+          user.level,
+        );
+        if (!active) return;
+        setPositions(eligiblePositions);
+        setFormData((prev) => ({ ...prev, position: eligiblePositions[0]?.name || '' }));
+      } catch (loadError) {
+        console.error('Failed to load aspirant registration options:', loadError);
+        if (active) setError('Unable to load currently open aspirant elections. Please return to the dashboard and try again.');
+      } finally {
+        if (active) setElectionsLoading(false);
       }
     };
-    fetchData();
-  }, []);
+    void fetchData();
+    return () => { active = false; };
+  }, [user.level, user.matricNo]);
 
   const handleElectionChange = async (electionId: string) => {
+    const election = elections.find((item) => item.id === electionId);
+    if (!isAspirantRegistrationAvailable(election)) {
+      setSelectedElectionId('');
+      setPositions([]);
+      setFormData((prev) => ({ ...prev, position: '' }));
+      return;
+    }
     setSelectedElectionId(electionId);
+    setPositions([]);
     setFormData(prev => ({ ...prev, position: '' }));
     if (!electionId) {
       setPositions([]);
       return;
     }
-    const p = await db.getPositions(electionId);
-    setPositions(p.map(pos => pos.name));
-    if (p.length > 0) setFormData(prev => ({ ...prev, position: p[0].name }));
+    try {
+      const p = await db.getPositions(electionId);
+      const eligiblePositions = getEligibleAspirantPositions(p, user.level);
+      setPositions(eligiblePositions);
+      setFormData(prev => ({ ...prev, position: eligiblePositions[0]?.name || '' }));
+    } catch (positionError) {
+      console.error('Failed to load eligible positions:', positionError);
+      setError('Unable to load positions for the selected election. Please select it again.');
+    }
   };
 
   // Reuse compression logic
@@ -119,16 +157,21 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
   };
 
   const selectedElection = elections.find((e) => e.id === selectedElectionId) || null;
-  const registrationClosed =
-    !selectedElection ||
-    selectedElection.aspirantRegistrationOpen === false ||
-    selectedElection.status === 'closed' ||
-    selectedElection.status === 'archived';
+  const registrationClosed = !isAspirantRegistrationAvailable(selectedElection);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (registrationClosed) {
         setError("Aspirant nominations are closed for the selected election.");
+        return;
+    }
+    const cgpa = Number(formData.cgpa);
+    if (!formData.cgpa.trim() || !Number.isFinite(cgpa) || cgpa < 0 || cgpa > 5) {
+        setError('Enter a valid CGPA between 0.00 and 5.00.');
+        return;
+    }
+    if (!positions.some((position) => position.name === formData.position)) {
+        setError('Select a position available to your level in this election.');
         return;
     }
     if (!passportPreview || !resultPreview) {
@@ -140,6 +183,41 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
     setSuccessMsg(null);
     
     try {
+        const latestApplications = await db.getMyAspirants(user.matricNo);
+        if (hasAspirantApplicationForElection(latestApplications, selectedElectionId)) {
+            setElections((current) => current.filter((election) => election.id !== selectedElectionId));
+            setSelectedElectionId('');
+            setPositions([]);
+            setFormData((prev) => ({ ...prev, position: '' }));
+            setError('You already have an application for this election. A student may submit only one application per election.');
+            return;
+        }
+        const latestElection = await db.getElection(selectedElectionId);
+        if (!isAspirantRegistrationAvailable(latestElection)) {
+            const refreshedElections = getStudentAspirantRegistrationElections(await db.getElections(), latestApplications);
+            setElections(refreshedElections);
+            const nextElection = refreshedElections[0] || null;
+            setSelectedElectionId(nextElection?.id || '');
+            const nextPositions = nextElection
+              ? getEligibleAspirantPositions(await db.getPositions(nextElection.id), user.level)
+              : [];
+            setPositions(nextPositions);
+            setFormData((prev) => ({ ...prev, position: nextPositions[0]?.name || '' }));
+            setError('Registration for this election is no longer open. Select another eligible election if available.');
+            return;
+        }
+
+        const latestPositions = getEligibleAspirantPositions(
+          await db.getPositions(selectedElectionId),
+          user.level,
+        );
+        if (!latestPositions.some((position) => position.name === formData.position)) {
+            setPositions(latestPositions);
+            setFormData((prev) => ({ ...prev, position: latestPositions[0]?.name || '' }));
+            setError('The selected position is no longer available to your level. Choose an available position and try again.');
+            return;
+        }
+
         await db.registerAspirant({
             fullName: user.fullName,
             matricNo: user.matricNo,
@@ -161,6 +239,31 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
         setLoading(false);
     }
   };
+
+  if (electionsLoading) {
+    return (
+      <div className="max-w-3xl mx-auto py-16 px-4 text-center">
+        <div className="inline-block animate-spin rounded-full h-8 w-8 border-b-2 border-emerald-600 mb-3" />
+        <p className="text-slate-600">Checking elections accepting nominations...</p>
+      </div>
+    );
+  }
+
+  if (!selectedElection || registrationClosed) {
+    return (
+      <div className="max-w-3xl mx-auto py-10 sm:py-16 px-4">
+        <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8 text-center">
+          <h1 className="text-xl sm:text-2xl font-bold text-slate-900">Aspirant Registration</h1>
+          <p className="mt-3 text-sm sm:text-base text-slate-600">
+            {error || 'There are no scheduled or live elections currently accepting aspirant applications.'}
+          </p>
+          <Button className="mt-6 w-full sm:w-auto" onClick={() => navigate('/dashboard')}>
+            Return to Student Dashboard
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-4xl mx-auto py-6 sm:py-10 px-3 sm:px-4">
@@ -204,13 +307,15 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                         <div>
                             <label className="block text-xs sm:text-sm font-medium text-gray-700">Position</label>
-                            <select className="mt-1 block w-full border border-gray-300 rounded-lg px-3 py-2 bg-white text-sm" value={formData.position} onChange={e => setFormData({...formData, position: e.target.value})}>
-                                {positions.map(p => <option key={p} value={p}>{p}</option>)}
+                            <p className="mt-1 text-xs text-slate-500">Choose one position for this application.</p>
+                            <select required className="mt-1 block w-full border border-gray-300 rounded-lg px-3 py-2 bg-white text-sm" value={formData.position} onChange={e => setFormData({...formData, position: e.target.value})}>
+                                <option value="">Select an eligible position</option>
+                                {positions.map(position => <option key={position.name} value={position.name}>{position.name}</option>)}
                             </select>
                         </div>
                         <div>
                             <label className="block text-xs sm:text-sm font-medium text-gray-700">CGPA</label>
-                            <input required type="text" placeholder="e.g. 3.50" className="mt-1 block w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" value={formData.cgpa} onChange={e => setFormData({...formData, cgpa: e.target.value})} />
+                            <input required type="number" min="0" max="5" step="0.01" placeholder="e.g. 3.50" className="mt-1 block w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" value={formData.cgpa} onChange={e => setFormData({...formData, cgpa: e.target.value})} />
                         </div>
                     </div>
                     
@@ -279,7 +384,7 @@ export const AspirantRegistration: React.FC<Props> = ({ user }) => {
                     </li>
                     <li className="flex items-start">
                         <span className="h-6 w-6 rounded-full bg-emerald-700 flex items-center justify-center mr-3 text-sm">2</span>
-                        <span>Minimum CGPA Requirement: <strong>3.00</strong>.</span>
+                        <span>Recommended minimum CGPA: <strong>{selectedElection.minCgpaRequirement || '2.50'}</strong>.</span>
                     </li>
                     <li className="flex items-start">
                         <span className="h-6 w-6 rounded-full bg-emerald-700 flex items-center justify-center mr-3 text-sm">3</span>
